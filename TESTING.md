@@ -33,7 +33,7 @@ This works on Windows and Linux. `make` runs `scripts\try-it-out.ps1` or
 `scripts/try-it-out.sh` depending on the OS. Without `make`, run the
 script directly (`.\scripts\try-it-out.ps1` on Windows,
 `./scripts/try-it-out.sh` on Linux). See
-[Building and running](README.md#building-and-running) for more on the
+[Development](README.md#development) for more on the
 make targets.
 
 The script:

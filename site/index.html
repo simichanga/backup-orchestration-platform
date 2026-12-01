@@ -1,0 +1,277 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>BOP - Backup Orchestration Platform</title>
+<meta name="description" content="BOP schedules, runs, verifies and prunes backups across a fleet of servers. One Go binary, restic storage, a built-in web console.">
+<meta name="color-scheme" content="dark">
+<meta name="theme-color" content="#12181b">
+<meta property="og:title" content="BOP - Backup Orchestration Platform">
+<meta property="og:description" content="A backup is only real once it has been restored. BOP verifies every backup three ways.">
+<meta property="og:type" content="website">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Ccircle cx='16' cy='16' r='13' fill='none' stroke='%23d1a565' stroke-width='3'/%3E%3Ccircle cx='16' cy='16' r='5' fill='%23d1a565'/%3E%3C/svg%3E">
+<style>
+:root {
+  --ink-950: #0c1012; --ink-900: #12181b; --ink-800: #1a2226; --ink-700: #232d32; --ink-600: #384349;
+  --paper-100: #f6f3ec; --paper-200: #e9e4d8;
+  --slate-400: #8a979e; --slate-500: #6b7880;
+  --brass-400: #d1a565; --brass-500: #b98a4a;
+  --sage-400: #8aab86; --sage-500: #6e8f6b;
+  --rust-400: #c06f57;
+  --display: 'Fraunces', ui-serif, Georgia, 'Times New Roman', serif;
+  --body: 'IBM Plex Sans', system-ui, -apple-system, 'Segoe UI', sans-serif;
+  --mono: 'IBM Plex Mono', ui-monospace, 'SFMono-Regular', Menlo, Consolas, monospace;
+  --gutter: clamp(1rem, 4vw, 2rem);
+  --measure: 68rem;
+}
+* { box-sizing: border-box; }
+html { scroll-behavior: smooth; }
+body {
+  margin: 0; background: var(--ink-900); color: var(--paper-200);
+  font: 1rem/1.6 var(--body); -webkit-font-smoothing: antialiased;
+}
+a { color: var(--brass-400); text-decoration-thickness: 1px; text-underline-offset: 3px; }
+a:hover { color: var(--paper-100); }
+a:focus-visible, .btn:focus-visible { outline: 2px solid var(--brass-400); outline-offset: 3px; border-radius: 3px; }
+.wrap { max-width: var(--measure); margin: 0 auto; padding: 0 var(--gutter); }
+code, pre, .mono { font-family: var(--mono); }
+
+/* nav */
+nav { border-bottom: 1px solid var(--ink-700); }
+nav .wrap { display: flex; align-items: center; justify-content: space-between; gap: 1rem; height: 3.5rem; }
+.brand { display: flex; align-items: center; gap: .6rem; font-family: var(--mono); font-weight: 600; letter-spacing: .08em; color: var(--paper-100); text-decoration: none; }
+.brand svg { width: 1.3rem; height: 1.3rem; }
+nav ul { display: flex; gap: 1.4rem; list-style: none; margin: 0; padding: 0; font-size: .9rem; }
+nav ul a { color: var(--slate-400); text-decoration: none; }
+nav ul a:hover { color: var(--paper-100); }
+@media (max-width: 36rem) { nav ul li:not(:last-child) { display: none; } }
+
+/* hero */
+.hero { padding: clamp(3.5rem, 9vw, 7rem) 0 clamp(3rem, 7vw, 5rem); }
+.eyebrow { font-family: var(--mono); font-size: .8rem; letter-spacing: .14em; text-transform: uppercase; color: var(--brass-400); margin: 0 0 1.2rem; }
+h1 { font: 600 clamp(2.4rem, 1.6rem + 4.2vw, 4.4rem)/1.05 var(--display); letter-spacing: -.02em; margin: 0 0 1.4rem; color: var(--paper-100); max-width: 16ch; }
+h1 em { font-style: italic; color: var(--brass-400); }
+.lede { font-size: clamp(1.05rem, 1rem + .4vw, 1.25rem); color: var(--paper-200); max-width: 38rem; margin: 0 0 2rem; }
+.cta { display: flex; flex-wrap: wrap; gap: .8rem; margin-bottom: 2.5rem; }
+.btn { display: inline-block; padding: .7rem 1.2rem; border-radius: 3px; font-weight: 600; font-size: .95rem; text-decoration: none; border: 1px solid var(--brass-500); }
+.btn.primary { background: var(--brass-500); color: var(--ink-950); }
+.btn.primary:hover { background: var(--brass-400); color: var(--ink-950); }
+.btn.ghost { color: var(--paper-100); border-color: var(--ink-600); }
+.btn.ghost:hover { border-color: var(--slate-400); }
+.facts { display: flex; flex-wrap: wrap; gap: .5rem 1.6rem; font-family: var(--mono); font-size: .82rem; color: var(--slate-400); margin: 0; padding: 0; list-style: none; }
+.facts li::before { content: "/ "; color: var(--brass-500); }
+
+/* sections */
+section { padding: clamp(2.5rem, 6vw, 4.5rem) 0; border-top: 1px solid var(--ink-700); }
+h2 { font: 600 clamp(1.6rem, 1.3rem + 1.5vw, 2.4rem)/1.15 var(--display); margin: 0 0 .8rem; color: var(--paper-100); letter-spacing: -.01em; }
+.sub { color: var(--slate-400); max-width: 40rem; margin: 0 0 2.2rem; }
+.sub strong { color: var(--paper-200); font-weight: 500; }
+
+/* pipeline */
+.pipeline { list-style: none; margin: 0; padding: 0; display: grid; gap: .6rem; counter-reset: step; }
+.pipeline li {
+  display: grid; grid-template-columns: 2.4rem 1fr; gap: .2rem 1rem; align-items: baseline;
+  padding: .9rem 1rem; background: var(--ink-800); border: 1px solid var(--ink-700); border-radius: 4px;
+  counter-increment: step;
+}
+.pipeline li::before { content: counter(step, decimal-leading-zero); font-family: var(--mono); color: var(--slate-500); font-size: .85rem; grid-row: span 2; }
+.pipeline b { font-weight: 600; color: var(--paper-100); }
+.pipeline span { color: var(--slate-400); font-size: .92rem; }
+.pipeline li.seal { border-color: var(--sage-500); background: linear-gradient(90deg, rgba(110,143,107,.14), var(--ink-800) 60%); }
+.pipeline li.seal::before { color: var(--sage-400); }
+.pipeline li.seal b::after { content: " · verification"; font-family: var(--mono); font-weight: 400; font-size: .75rem; color: var(--sage-400); letter-spacing: .04em; }
+@media (min-width: 52rem) { .pipeline { grid-template-columns: 1fr 1fr; } }
+.tiers { display: grid; gap: 1rem; margin-top: 2rem; }
+@media (min-width: 52rem) { .tiers { grid-template-columns: repeat(3, 1fr); } }
+.tier { border-left: 2px solid var(--sage-500); padding: .2rem 0 .2rem 1rem; }
+.tier h3 { margin: 0 0 .3rem; font: 600 1.05rem var(--display); color: var(--paper-100); }
+.tier p { margin: 0; color: var(--slate-400); font-size: .93rem; }
+.tier .cost { font-family: var(--mono); font-size: .75rem; color: var(--sage-400); text-transform: uppercase; letter-spacing: .08em; }
+
+/* features */
+.grid { display: grid; gap: 1rem; grid-template-columns: repeat(auto-fit, minmax(15rem, 1fr)); }
+.card { background: var(--ink-800); border: 1px solid var(--ink-700); border-radius: 4px; padding: 1.2rem 1.2rem 1.3rem; }
+.card h3 { margin: 0 0 .4rem; font: 600 1.05rem var(--display); color: var(--paper-100); }
+.card p { margin: 0; color: var(--slate-400); font-size: .93rem; }
+
+/* code */
+.two { display: grid; gap: 1.2rem; }
+@media (min-width: 52rem) { .two { grid-template-columns: 1fr 1.25fr; align-items: start; } }
+.term { background: var(--ink-950); border: 1px solid var(--ink-700); border-radius: 4px; overflow: hidden; }
+.term header { display: flex; align-items: center; gap: .5rem; padding: .5rem .9rem; border-bottom: 1px solid var(--ink-700); font-family: var(--mono); font-size: .75rem; color: var(--slate-500); }
+.term header i { width: .5rem; height: .5rem; border-radius: 50%; background: var(--ink-600); }
+pre { margin: 0; padding: 1rem; overflow-x: auto; font-size: .82rem; line-height: 1.65; color: var(--paper-200); }
+pre .c { color: var(--slate-500); }
+pre .k { color: var(--brass-400); }
+pre .s { color: var(--sage-400); }
+
+/* status */
+.status { display: grid; gap: 1rem; }
+@media (min-width: 52rem) { .status { grid-template-columns: 1fr 1fr; } }
+.status h3 { margin: 0 0 .6rem; font: 600 .8rem var(--mono); letter-spacing: .12em; text-transform: uppercase; }
+.status .done h3 { color: var(--sage-400); }
+.status .todo h3 { color: var(--rust-400); }
+.status ul { margin: 0; padding-left: 1.1rem; color: var(--slate-400); font-size: .95rem; }
+.status li { margin-bottom: .35rem; }
+.status li::marker { color: var(--ink-600); }
+
+footer { border-top: 1px solid var(--ink-700); padding: 2rem 0 3rem; color: var(--slate-500); font-size: .88rem; }
+footer .wrap { display: flex; flex-wrap: wrap; justify-content: space-between; gap: .8rem 2rem; }
+footer a { color: var(--slate-400); }
+@media (prefers-reduced-motion: reduce) { html { scroll-behavior: auto; } }
+</style>
+</head>
+<body>
+
+<nav aria-label="Main">
+  <div class="wrap">
+    <a class="brand" href="#top" id="top">
+      <svg viewBox="0 0 32 32" aria-hidden="true"><circle cx="16" cy="16" r="13" fill="none" stroke="#d1a565" stroke-width="3"/><circle cx="16" cy="16" r="5" fill="#d1a565"/></svg>
+      BOP
+    </a>
+    <ul>
+      <li><a href="#pipeline">Pipeline</a></li>
+      <li><a href="#features">Features</a></li>
+      <li><a href="#try">Try it</a></li>
+      <li><a href="https://github.com/simichanga/backup-orchestration-platform">GitHub</a></li>
+    </ul>
+  </div>
+</nav>
+
+<main>
+<header class="hero">
+  <div class="wrap">
+    <p class="eyebrow">Backup Orchestration Platform</p>
+    <h1>A backup is only real once it has been <em>restored</em>.</h1>
+    <p class="lede">BOP schedules, runs, verifies and prunes backups across your servers. It checks every backup three ways, so a bad one shows up tonight and not during the outage. Storage is handled by restic. BOP does the rest.</p>
+    <div class="cta">
+      <a class="btn primary" href="https://github.com/simichanga/backup-orchestration-platform">View on GitHub</a>
+      <a class="btn ghost" href="https://github.com/simichanga/backup-orchestration-platform/blob/main/docs/03-getting-started/quickstart.md">Quickstart</a>
+      <a class="btn ghost" href="https://github.com/simichanga/backup-orchestration-platform/releases">Releases</a>
+    </div>
+    <ul class="facts">
+      <li>Go 1.25, single binary</li>
+      <li>React + TypeScript console</li>
+      <li>restic storage</li>
+      <li>Linux and Windows</li>
+    </ul>
+  </div>
+</header>
+
+<section id="pipeline">
+  <div class="wrap">
+    <h2>One pipeline, every data source</h2>
+    <p class="sub">Every job goes through the same steps, enforced by the controller. <strong>Plugins can't skip any.</strong> The highlighted steps are the checks.</p>
+    <ol class="pipeline">
+      <li><b>Discover</b><span>The plugin lists what it can back up on the host.</span></li>
+      <li><b>Backup</b><span>The plugin streams a dump or archive into a local artifact.</span></li>
+      <li class="seal"><b>Verify structure</b><span>Is the dump parseable, is the archive complete? Fails fast, before any upload.</span></li>
+      <li><b>Checksum</b><span>SHA-256 recorded with the snapshot metadata.</span></li>
+      <li><b>Store</b><span>restic uploads the artifact as an encrypted, deduplicated snapshot.</span></li>
+      <li class="seal"><b>Verify storage</b><span>restic confirms the snapshot survived the trip.</span></li>
+      <li class="seal"><b>Restore test</b><span>Restored into a scratch target, never the live resource.</span></li>
+      <li><b>Retention and events</b><span>Old snapshots pruned per policy, every step logged and counted.</span></li>
+    </ol>
+    <div class="tiers">
+      <div class="tier"><span class="cost">milliseconds</span><h3>1. Structure</h3><p>Cheap checks on the artifact itself, done by the plugin.</p></div>
+      <div class="tier"><span class="cost">seconds</span><h3>2. Storage</h3><p>Repository integrity after upload.</p></div>
+      <div class="tier"><span class="cost">minutes, run less often</span><h3>3. Restore</h3><p>Proof the backup restores, not just that it exists.</p></div>
+    </div>
+  </div>
+</section>
+
+<section id="features">
+  <div class="wrap">
+    <h2>What's in the box</h2>
+    <p class="sub">An orchestration layer, not a storage engine.</p>
+    <div class="grid">
+      <div class="card"><h3>Five plugins</h3><p>PostgreSQL, MariaDB, filesystem paths, systemd journal and Docker logs, IBM Informix. SSH-based, with <code>docker exec</code> for the database plugins.</p></div>
+      <div class="card"><h3>Inventory as code</h3><p>Hosts, plugins, cron schedules and retention live in one YAML file. Adding a server is a config change.</p></div>
+      <div class="card"><h3>Web console</h3><p>React app embedded in the binary. Jobs, snapshots, an event timeline, and a seal that fills in as verification steps pass.</p></div>
+      <div class="card"><h3>REST API</h3><p>Separate read and write tokens. Unset the write token and write access doesn't exist.</p></div>
+      <div class="card"><h3>Crash-safe jobs</h3><p>Jobs are saved to the database before they're queued, and re-queued on startup. The in-memory queue is never the record of truth.</p></div>
+      <div class="card"><h3>Observability</h3><p>Prometheus metrics, structured JSON logs, and every event stored and age-pruned.</p></div>
+      <div class="card"><h3>SQLite or PostgreSQL</h3><p>Zero-setup by default. Postgres is the first step toward multi-controller HA.</p></div>
+      <div class="card"><h3>Self-updating hosts</h3><p>Tagged releases, plus a pull-based updater that verifies checksums and rolls back if the new version won't start.</p></div>
+    </div>
+  </div>
+</section>
+
+<section id="try">
+  <div class="wrap">
+    <h2>Try it in two commands</h2>
+    <p class="sub">The demo starts a throwaway Docker container, runs a real controller against it and opens the console. Needs Go, Node.js, Docker and restic.</p>
+    <div class="two">
+      <div class="term">
+        <header><i></i><i></i><i></i><span>terminal</span></header>
+<pre><span class="c"># checks your tools, scaffolds config</span>
+$ make setup
+
+<span class="c"># real backup against a demo target</span>
+$ make demo
+
+<span class="c"># clean up afterwards</span>
+$ make demo-clean</pre>
+      </div>
+      <div class="term">
+        <header><i></i><i></i><i></i><span>inventory.yaml</span></header>
+<pre><span class="k">servers:</span>
+  <span class="k">prod-db:</span>
+    <span class="k">host:</span> 192.168.1.100
+    <span class="k">ssh_user:</span> bop
+    <span class="k">plugins:</span>
+      <span class="k">postgres:</span>
+        <span class="k">config:</span>
+          <span class="k">username:</span> backup_user
+          <span class="k">password_env:</span> PG_BACKUP_PASSWORD
+          <span class="k">databases:</span> [myapp]
+    <span class="k">retention:</span> { daily: 7, weekly: 4, monthly: 3 }
+    <span class="k">schedule:</span> <span class="s">"0 3 * * *"</span>
+    <span class="k">verification:</span> { enabled: true }</pre>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section id="status">
+  <div class="wrap">
+    <h2>Where it stands</h2>
+    <p class="sub">Written up plainly, including what isn't built.</p>
+    <div class="status">
+      <div class="done">
+        <h3>Working</h3>
+        <ul>
+          <li>Scheduling, five plugins, restic storage</li>
+          <li>Three-level verification with restore tests</li>
+          <li>REST API and embedded web console</li>
+          <li>SQLite and PostgreSQL metadata</li>
+          <li>CI, tagged releases, pull-based deployment</li>
+          <li>postgres and filesystem plugins run against real hosts and containers</li>
+        </ul>
+      </div>
+      <div class="todo">
+        <h3>Not built yet</h3>
+        <ul>
+          <li>High availability. One controller at a time. <a href="https://github.com/simichanga/backup-orchestration-platform/blob/main/docs/06-high-availability.md">Design written.</a></li>
+          <li>Restores over the API. CLI only, on purpose.</li>
+          <li>Runtime plugin loading. <a href="https://github.com/simichanga/backup-orchestration-platform/blob/main/docs/07-out-of-process-plugins.md">Design written.</a></li>
+        </ul>
+      </div>
+    </div>
+  </div>
+</section>
+</main>
+
+<footer>
+  <div class="wrap">
+    <span>BOP · MIT licensed</span>
+    <span>
+      <a href="https://github.com/simichanga/backup-orchestration-platform">Source</a> ·
+      <a href="https://github.com/simichanga/backup-orchestration-platform/tree/main/docs">Docs</a> ·
+      <a href="https://github.com/simichanga/backup-orchestration-platform/blob/main/docs/08-roadmap.md">Roadmap</a>
+    </span>
+  </div>
+</footer>
+</body>
+</html>

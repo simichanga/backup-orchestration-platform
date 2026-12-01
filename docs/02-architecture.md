@@ -84,7 +84,7 @@ The controller loops over the queue. For each job it:
 5. Calls `plugin.Verify()` as a quick structural check, failing early
    before any expensive work.
 6. Computes a checksum.
-7. Optionally encrypts the artifact.
+7. Encryption hook: not implemented yet (the artifact is left unencrypted here). restic encrypts the repository itself.
 8. Hands it to the storage provider (`Store()`).
 9. Records metadata (snapshot ID, host, plugin, timestamps, size,
    checksum).

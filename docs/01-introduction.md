@@ -85,7 +85,7 @@ The controller treats every plugin the same way.
 
 `Verify()` is a quick **structural check**. It's not an integrity check of
 the stored data and it's not a restore test. It runs right after
-`Backup()`, before checksumming, encryption or upload, and asks "does
+`Backup()`, before checksumming or upload, and asks "does
 this artifact look right?" (is the dump parseable, is the tar complete).
 Together with the other two checks, that gives three levels, cheapest
 first:
