@@ -1,162 +1,112 @@
 # Out-of-Process Plugin Loading (Proposal)
 
-**Status: proposal, not implemented.** Same status as
-`docs/06-high-availability.md`: a design doc to react to, written
-docs-first, not a description of shipped behavior. `config.PluginsConfig`
-(`plugins.dir`, `plugins.allow_unsigned`) already exists in the config
-schema but is unused by any code today - this proposal is what would
-finally give those fields meaning.
+**Status: proposal, not implemented.** The config already has
+`plugins.dir` and `plugins.allow_unsigned`, but nothing uses them. This
+is the design that would.
 
-## The problem, precisely
+## The problem
 
-Phase 1's two plugins (postgres, filesystem) compile directly into the
-`bop` binary (`docs/02-architecture.md`'s Plugin Engine section: "core
-plugins are compiled into the bop binary; no separate install step").
-Adding a third data source today means changing BOP's own source and
-shipping a new `bop` binary. That's fine for a small, stable set of
-built-in plugins, and deliberately deferred rather than solved in Phase 1
-(per this project's repeated "don't build for a need that doesn't exist
-yet" pattern this session). It stops being fine the moment someone wants
-a plugin BOP's maintainers didn't write, or wants to update one plugin
-without redeploying the whole controller.
+All plugins are compiled into the `bop` binary (see the Plugin Engine
+section of `docs/02-architecture.md`). Adding a data source means
+changing BOP's code and shipping a new binary. That's fine for a small
+set of built-in plugins, but not if someone wants a plugin that isn't in
+the main repo, or wants to update one plugin without redeploying the
+controller.
 
-## Recommendation: subprocess + gRPC (HashiCorp go-plugin pattern)
+## Recommendation: subprocess + gRPC (the go-plugin approach)
 
-Three real options exist; two are worth ruling out explicitly rather than
-silently:
+The options I looked at:
 
-- **Go's native `plugin` package (`.so` files).** Rejected: Linux/macOS
-  only (no Windows - this project's own dev machine is Windows, per
-  memory), and the host binary and plugin `.so` must be built with the
-  *exact* same Go toolchain version or loading fails at runtime with an
-  opaque error. That's an unacceptably fragile distribution story for
-  third-party plugins built independently of BOP's own release cadence.
-- **A bespoke stdin/stdout line-protocol.** Rejected: reinvents framing,
-  versioning, and error handling that a well-established pattern already
-  solves correctly. Not worth the maintenance burden for marginal
-  simplicity gains.
-- **Subprocess + gRPC over a local Unix socket/named pipe** (the pattern
-  `github.com/hashicorp/go-plugin` implements, used by Terraform, Vault,
-  Packer, Nomad). **Recommended.** BOP execs the plugin binary as a
-  subprocess; the subprocess speaks a defined gRPC service back over a
-  handshake-negotiated local socket; go-plugin handles process lifecycle,
-  handshake versioning, and clean shutdown already, battle-tested at
-  significant scale. This also opens the door to plugins written in any
-  language with gRPC support, not just Go, without BOP committing to that
-  now.
+- **Go's `plugin` package (`.so` files).** Rejected. No Windows support
+  (and I develop on Windows), and the plugin has to be built with exactly
+  the same Go version as `bop` or it fails to load with an unhelpful
+  error. Too fragile for plugins built separately from BOP.
+- **A custom stdin/stdout protocol.** Rejected. I'd be rebuilding
+  framing, versioning and error handling that existing tools already get
+  right.
+- **Subprocess + gRPC over a local socket**, as implemented by
+  `github.com/hashicorp/go-plugin` (used by Terraform, Vault, Packer and
+  Nomad). **Recommended.** BOP starts the plugin binary, which serves a
+  gRPC API over a local socket negotiated in a handshake. go-plugin
+  handles process lifecycle, version negotiation and shutdown. It would
+  also allow plugins in other languages later.
 
-## What the wire protocol looks like
+## Wire protocol
 
-A new protobuf-defined gRPC service, structurally mirroring
-`internal/plugin.BackupPlugin` almost exactly - `Discover`, `Backup`,
-`Restore`, `Verify`, `Health`, `Metadata` become RPC methods instead of Go
-interface methods. This is the key design property worth stating clearly:
-**the controller's pipeline (`internal/controller/controller.go`) does not
-change at all.** It already only depends on the `plugin.BackupPlugin`
-interface, constructed via a `PluginFactory` function
-(`func(srv, cfg, tempDir) (plugin.BackupPlugin, error)`) - see
-`Controller.RegisterPlugin`. An out-of-process plugin needs exactly one
-new thing: a `PluginFactory` implementation that, instead of constructing
-a Go struct directly (like `postgres.NewFactory` does today), launches the
-subprocess via go-plugin's client and returns a thin wrapper struct whose
-six methods translate directly into gRPC calls. Everything upstream of
-that factory - `RunJob`, verification, retention, events, metrics - needs
-zero changes. This is the plugin abstraction doing exactly the job it was
-designed for.
+A protobuf gRPC service that mirrors `plugin.BackupPlugin`: `Discover`,
+`Backup`, `Restore`, `Verify`, `Health` and `Metadata` become RPCs.
 
-Protocol versioning: go-plugin's handshake already carries a protocol
-version; BOP pins one and refuses to load a plugin that negotiates a
-different one, with a clear error naming both versions - not a crash or a
-silent partial-compatibility attempt.
+The important part: **the controller pipeline
+(`internal/controller/controller.go`) doesn't change.** It only depends
+on the `plugin.BackupPlugin` interface, built by a `PluginFactory`
+(`func(srv, cfg, tempDir) (plugin.BackupPlugin, error)`, see
+`Controller.RegisterPlugin`). An external plugin just needs a factory
+that starts the subprocess through go-plugin and returns a small wrapper
+whose six methods make gRPC calls. `RunJob`, verification, retention,
+events and metrics stay as they are.
 
-## Lifecycle: per-job, not long-lived
+The informix plugin already works in a similar way: it talks to a
+separate `ifx-agent` process over gRPC behind an interface.
 
-Given Phase 1's single-serial-consumer model (one job runs at a time,
-start to finish, before the next begins - see `docs/05-operations.md`),
-the simplest correct lifecycle is: launch the plugin subprocess when
-`PluginFactory` is called for a job (which already happens fresh per job
-today, in-process plugins included - see `runPipeline`), use it for that
-job's `Discover`/`Backup`/`Verify`/`Restore` calls, then terminate it
-(go-plugin's `Client.Kill()`) once the job finishes. No pooling, no
-keep-alive between jobs. This matches the existing in-process factory
-pattern's actual behavior (a new `sshexec.SSHExecutor` is already
-constructed fresh per job today) rather than introducing a new lifecycle
-model alongside it. Revisit only if per-job subprocess startup overhead is
-measured to actually matter - not assumed upfront.
+Versioning: go-plugin's handshake includes a protocol version. BOP pins
+one and refuses to load a plugin with a different version, with an error
+that names both.
 
-## Security model: signing, not sandboxing
+## Lifecycle: one process per job
 
-`plugins.allow_unsigned` already exists in the config schema, unused.
-This proposal gives it a real meaning:
+The controller runs one job at a time (see `docs/05-operations.md`), and
+plugin factories are already called fresh for each job. So the simplest
+approach is to start the plugin process when the factory is called, use
+it for that job, and kill it (`Client.Kill()`) when the job ends. No
+pooling. That matches how in-process plugins work now (a new SSH executor
+per job). If startup cost turns out to matter, that can change later.
 
-- A plugin binary must be signed (proposed: `minisign` - a single static
-  binary, no PKI/CA infrastructure to stand up, consistent with this
-  project's preference for the smallest dependency that solves the actual
-  problem, same reasoning as choosing static bearer tokens over OIDC for
-  the HTTP API).
-- BOP verifies the signature against a trusted public key
-  (`plugins.trusted_keys_file`, a new config field, `*_file`-only since a
-  public key isn't a secret) before exec'ing anything found in
-  `plugins.dir`. An unsigned or badly-signed binary is refused with a
-  clear error, not silently skipped.
-- `plugins.allow_unsigned: true` explicitly opts out, for local
-  development/testing only - the same "no insecure fallback by default"
-  posture already established for SSH host-key verification
-  (`internal/sshexec`) and now the HTTP API's bearer-token requirement.
-  Setting it should log a warning on every `bop controller` startup, not
-  just silently work, so it's not accidentally left on in production.
+## Security: signing, not sandboxing
 
-**Explicitly not proposed for v1:** OS-level sandboxing beyond ordinary
-process isolation (no seccomp, no gVisor, no container-per-plugin). A
-plugin subprocess runs with the same OS-user privileges as `bop
-controller` itself. Signing proves *provenance* (this binary is what the
-trusted key-holder published), not that the binary is *safe* to run -
-that's a real gap worth naming explicitly rather than implying signing
-solves more than it does. Real sandboxing is a legitimate future
-hardening step once out-of-process loading exists at all, not a
-prerequisite for shipping it.
+This gives `plugins.allow_unsigned` a real meaning:
+
+- Plugin binaries must be signed. Proposed tool: `minisign`, a single
+  static binary with no PKI to set up.
+- Before running anything from `plugins.dir`, BOP checks its signature
+  against a trusted public key (`plugins.trusted_keys_file`, a new
+  setting). Unsigned or badly signed binaries are refused with a clear
+  error, not skipped quietly.
+- `plugins.allow_unsigned: true` turns the check off for local
+  development. BOP should log a warning on every startup when it's set,
+  so it doesn't get left on in production by accident. That's the same
+  "secure by default" approach as SSH host key checking and API tokens.
+
+**Not in v1:** sandboxing beyond normal process isolation (no seccomp,
+gVisor or containers). A plugin runs as the same OS user as
+`bop controller`. Signing proves who published the binary, not that it's
+safe to run. Real sandboxing could come later.
 
 ## Discovery
 
-`plugins.dir` (already documented, unused) is scanned at `bop controller`
-startup for executable files matching a naming convention (proposed:
-`bop-plugin-<name>`, e.g. `bop-plugin-mysql`). Each is signature-verified
-(above), then registered under `<name>` via the same
-`Controller.RegisterPlugin` call in-process plugins already use - from the
-controller's perspective, an out-of-process plugin and `postgres`/
-`filesystem` are registered identically; only what's behind the
-`PluginFactory` differs. A plugin name colliding with a built-in
-(`postgres`, `filesystem`) is a startup error, not silent shadowing either
-way.
+On startup, `bop controller` scans `plugins.dir` for executables named
+`bop-plugin-<name>` (e.g. `bop-plugin-mysql`), checks each signature, and
+registers it as `<name>` through the same `Controller.RegisterPlugin`
+used by built-in plugins. To the controller, built-in and external
+plugins look the same. A name that clashes with a built-in plugin is a
+startup error.
 
-## Explicitly out of scope for this proposal
+## Out of scope
 
-- **Hot-reloading.** Picking up a new/updated plugin binary requires
-  restarting `bop controller` (rescans `plugins.dir` at startup only).
-  Live reload is real complexity for a benefit ("update one plugin
-  without a controller restart") that hasn't been shown to matter yet.
-- **A plugin registry/marketplace.** Out of scope entirely - `plugins.dir`
-  is populated by whatever mechanism the operator already uses to deploy
-  files to the controller host (config management, a deploy pipeline),
-  not something BOP fetches or indexes itself.
-- **Non-Go plugin implementations.** gRPC makes this *possible* later, but
-  writing (or documenting how to write) a plugin in another language is
-  not part of this proposal - Phase 1's plugin SDK stays Go-only for now.
+- **Hot reload.** New or updated plugins are picked up on controller
+  restart only.
+- **A plugin registry or marketplace.** Operators put binaries in
+  `plugins.dir` with whatever deployment tooling they already use.
+- **Non-Go plugins.** gRPC makes it possible later, but the plugin SDK
+  stays Go-only for now.
 
-## Open questions (need a decision before implementation starts)
+## Open questions
 
-1. Is `minisign` an acceptable new dependency (both for BOP - verifying
-   signatures - and for anyone wanting to publish a plugin - signing
-   them), or is a different signing mechanism (`cosign`/Sigstore, GPG)
-   preferred? `cosign` is heavier but more standard in the container-image
-   ecosystem if plugin distribution ever looks like that.
-2. Should a signature-verification failure be fatal (`bop controller`
-   refuses to start at all) or does it skip just that one plugin with a
-   loud error, starting up with everything else registered? The latter is
-   more available but means a bad plugin doesn't block controller startup
-   the way a bad cron expression already does today (per
-   `docs/02-architecture.md`'s scheduler notes) - worth being consistent
-   with that existing precedent rather than deciding fresh.
-3. Priority relative to `docs/06-high-availability.md` - both are real
-   work; which matters more for what's actually planned to run BOP against
-   next?
+1. `minisign`, or something more standard like `cosign`/Sigstore or GPG?
+   `cosign` is heavier but common in container tooling, if plugin
+   distribution ever goes that way.
+2. Should a bad signature stop `bop controller` from starting, or just
+   skip that plugin with a loud error? A bad cron expression already
+   blocks startup (see the scheduler section of
+   `docs/02-architecture.md`), so failing hard would be consistent.
+
+HA comes first (see `docs/06-high-availability.md`).

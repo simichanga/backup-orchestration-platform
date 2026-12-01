@@ -1,10 +1,9 @@
 # Inventory Reference
 
-`inventory.yaml` is the source of truth for hosts, plugin assignments,
-retention policies, and schedules (see
-[Configuration Reference](configuration.md) for `config.yaml`, which is a
-separate file). This page documents the full schema; see the
-[Quickstart](quickstart.md) for a worked end-to-end example.
+`inventory.yaml` lists your hosts, which plugins run on them, retention
+and schedules. `config.yaml` is a separate file, covered in the
+[Configuration Reference](configuration.md). This page is the full
+schema. The [Quickstart](quickstart.md) has a complete example.
 
 ## Top-Level Structure
 
@@ -23,38 +22,35 @@ servers:
       ...
 ```
 
-`<server-name>` is an arbitrary logical identifier you choose (e.g.
-`prod-db`, `web-01`) - it's what you pass to `--host` on `bop backup` and
-`bop snapshot list`, and what shows up as the `host` label on events,
-snapshots, and Prometheus metrics. It does not need to match the actual
-hostname.
+`<server-name>` is any name you like (e.g. `prod-db`, `web-01`). It's
+what you pass to `--host` on `bop backup` and `bop snapshot list`, and
+it's the `host` label on events, snapshots and metrics. It doesn't have
+to match the real hostname.
 
 ## Server Fields
 
 | Field          | Type   | Required                          | Description |
 |----------------|--------|------------------------------------|--------------|
-| `host`         | string | yes                                | Hostname or IP address the postgres/filesystem plugins SSH into. Connected to on port 22 (not yet configurable - see [Configuration Reference](configuration.md)'s deferred-items note). |
+| `host`         | string | yes                                | Hostname or IP address the SSH-based plugins connect to. Always port 22 for now. |
 | `ssh_user`     | string | yes, if any plugin needs SSH       | SSH username. |
 | `ssh_key`      | string | yes, if any plugin needs SSH       | Path to a private key file (any format `golang.org/x/crypto/ssh.ParsePrivateKey` accepts - ed25519, RSA, ECDSA). No passphrase-protected keys yet. |
 | `plugins`      | map    | yes, at least one                  | See [Plugins](#plugins) below. |
 | `retention`    | object | yes                                | Daily/weekly/monthly/yearly counts - see [Retention](#retention). |
-| `schedule`     | string | no                                 | A standard 5-field cron expression (e.g. `"0 3 * * *"`). Omit to leave this server manual-only, triggered with `bop backup`. Validated at `bop controller` startup - an invalid expression is a startup error, not a silently-never-firing schedule. |
+| `schedule`     | string | no                                 | A standard 5-field cron expression (e.g. `"0 3 * * *"`). Leave it out for manual-only backups (`bop backup`). Checked at `bop controller` startup, so an invalid expression stops the controller instead of silently never running. |
 | `verification` | object | no                                 | Per-host override of `config.yaml`'s global `verification` block - see [Verification Override](#verification-override). |
 | `storage`      | string | no                                 | Name of a `config.yaml` `storage.repositories` entry to keep this server's backups in, instead of the default `storage.restic` repository (e.g. host logs on a different machine than database backups). Checked at startup: an undefined name fails `bop controller`/`bop backup` immediately. `bop restore` finds the right repository from the snapshot's server (or `--host`). |
 
-The `host` connects to whatever the SSH server's own host key verification
-demands - see `config.yaml`'s `ssh.known_hosts_file`
-([Configuration Reference](configuration.md)). Populate it with
-`ssh-keyscan` before a server's first real connection.
+The host's SSH key has to be in `config.yaml`'s `ssh.known_hosts_file`
+([Configuration Reference](configuration.md)). Add it with
+`ssh-keyscan` before the first connection.
 
 ## Plugins
 
-`plugins` is a **map, not a list**: a plugin with no configuration has a
-null value, and a plugin that needs configuration nests it under a
-`config` key. This isn't cosmetic - Viper (used for `config.yaml`) silently
-drops null-valued YAML keys, which is exactly why `inventory.yaml` is
-parsed directly with `yaml.v3` instead (see `internal/inventory`'s package
-doc if you're touching that code).
+`plugins` is a **map, not a list**. A plugin with no settings has a null
+value, and a plugin with settings puts them under `config`. Viper (used
+for `config.yaml`) silently drops null YAML keys, which is why
+`inventory.yaml` is parsed with `yaml.v3` directly (see
+`internal/inventory`'s package doc).
 
 ```yaml
 plugins:
@@ -70,32 +66,28 @@ plugins:
         - /var/www
 ```
 
-A server with multiple plugins gets one job per plugin per scheduled tick
-(and one snapshot per resource, per plugin) - not one combined job.
+A server with several plugins gets one job per plugin on each scheduled
+run (and one snapshot per resource), not one combined job.
 
 ### `postgres`
 
-Connects over SSH and runs `pg_dump`/`psql` directly on the target host,
-or inside a Docker container via `docker exec` when `container` is set -
-most Postgres deployments run containerized, hence the option.
+Connects over SSH and runs `pg_dump`/`psql` on the target host, or
+inside a Docker container with `docker exec` when `container` is set.
 
 | Key            | Type          | Required | Description |
 |----------------|---------------|----------|--------------|
 | `username`     | string        | yes      | Postgres role to connect as. |
-| `password_env` | string        | yes      | Name of an environment variable, already present in the `bop` process's own environment (e.g. via systemd `EnvironmentFile=` - see [Running BOP in Production](../05-operations.md)), holding the password. Never put the password in inventory.yaml directly. |
+| `password_env` | string        | yes      | Name of an environment variable in the `bop` process's environment that holds the password (e.g. set with systemd `EnvironmentFile=`, see [Running BOP in Production](../05-operations.md)). Don't put the password in inventory.yaml. |
 | `databases`    | list of string| yes, at least one | Database names to back up. Each becomes one resource (one job step, one snapshot). |
 | `container`    | string        | no       | Docker container name. When set, `pg_dump`/`psql` run via `docker exec [-i] <container> ...` instead of directly on the host. |
 
-Each configured database is dumped with `pg_dump`'s default plain-text SQL
-format (not the custom/directory format), so restore only ever needs
-`psql`, never `pg_restore`.
+Databases are dumped in `pg_dump`'s plain SQL format, so restoring only
+needs `psql`, not `pg_restore`.
 
-The restore-test pipeline step (`verification.enabled`) is fully
-functional for this plugin: it provisions a scratch
-`<database>-bop-verify` database, restores into it, and drops it
-afterward - see
-[Writing a Plugin](../04-writing-plugins.md#restore-test-support) for the
-ownership-safety contract this relies on.
+Restore tests (`verification.enabled`) create a scratch
+`<database>-bop-verify` database, restore into it and drop it. See
+[Writing a Plugin](../04-writing-plugins.md#restore-test-support) for how
+it avoids touching databases it didn't create.
 
 ### `mariadb`
 
@@ -144,8 +136,8 @@ stateless, and gap-free as long as fewer consecutive runs are missed than
 the window spans. Consecutive snapshots overlap, which restic
 deduplicates, so a wider window costs dump time, not repository space.
 
-Logs are not restorable in place: `Restore` always fails, so never set
-`verification:` on a server using this plugin. Read a backed-up log with
+Logs can't be restored in place (`Restore` always fails), so don't set
+`verification:` on a server that uses this plugin. Read a backed-up log with
 `bop restore --snapshot <id> --target <file>`.
 
 Retention caveat: `forget --keep-daily N` keeps the last N days *that
@@ -164,30 +156,27 @@ configured path.
 | `paths`     | list of string | yes, at least one | Absolute paths on the target host. Each becomes one resource. Must be directories (see below). |
 | `excludes`  | list of string | no       | `tar --exclude` patterns, applied to every path. |
 
-Paths are assumed to be directories: the plugin `tar`s the directory's
-contents (`-C <parent> <basename>`) and, on restore, extracts with
-`--strip-components=1` into the target - a bare file path will not restore
-correctly.
+Paths must be directories. The plugin tars the directory
+(`-C <parent> <basename>`) and restores with `--strip-components=1` into
+the target, so a single file path won't restore correctly.
 
-The restore-test pipeline step is functional for this plugin too: it
-restores into a disposable directory under `/tmp` (regardless of what
-`verification.target_dir` is set to - see
-[Configuration Reference](configuration.md)) and cleans up afterward.
+Restore tests extract into a temporary directory under `/tmp` (ignoring
+`verification.target_dir`) and clean up afterwards.
 
 ### `informix`
 
-Backs up IBM Informix databases through `ifx-agent`, a separate gRPC
-subprocess from the [informix-odbc](https://github.com/simichanga/informix-odbc)
-project that `bop` spawns locally and talks to - not SSH. The `host`/
-`ssh_user`/`ssh_key` fields above are not used by this plugin at all;
-the Informix server address lives in its own `host`/`port` keys below.
+Backs up IBM Informix tables through `ifx-agent`, a gRPC helper process
+from my [informix-odbc](https://github.com/simichanga/informix-odbc)
+project. `bop` starts it locally and talks to it instead of using SSH. The
+server-level `host`/`ssh_user`/`ssh_key` fields aren't used. The Informix
+address goes in the plugin's own `host`/`port` keys.
 
 | Key            | Type           | Required | Description |
 |----------------|----------------|----------|--------------|
 | `host`         | string         | yes      | Informix server hostname or IP. |
 | `port`         | number         | yes      | Informix server port (e.g. `9088`). |
 | `username`     | string         | yes      | Informix user to connect as. |
-| `password_env` | string         | yes      | Name of an environment variable holding the password - same convention as `postgres`'s `password_env` above. |
+| `password_env` | string         | yes      | Name of an environment variable holding the password, same as `postgres`. |
 | `server_name`  | string         | yes      | The `INFORMIXSERVER` value (Informix's own server identifier, not the hostname). |
 | `database`     | string         | yes      | Database name. |
 | `tables`       | list of string | yes, at least one | Table names to back up. Each becomes one resource (one job step, one snapshot). |
@@ -209,25 +198,23 @@ plugins:
       agent_path: /usr/local/bin/ifx-agent
 ```
 
-This config can also be set (or changed) without touching
-`inventory.yaml` at all, through the API or web UI - see
+You can also set or change this from the API or web UI without editing
+`inventory.yaml`. See
 [Web-configurable plugin settings](../05-operations.md#web-configurable-plugin-settings).
 
-Restore re-inserts rows into the table named in the backup artifact -
-it does not recreate a dropped table from scratch (that's planned, not
-built yet). The restore-test pipeline step runs the same insert path
-against the real table, inside a transaction that is always rolled
-back, never committed - there is no scratch table, since Informix in
-this setup does not support `CREATE TABLE ... (LIKE ...)` as a
-structure copy.
+Restore re-inserts rows into the table named in the backup. It doesn't
+recreate a dropped table yet. The restore test runs the same inserts
+against the real table inside a transaction that's always rolled back.
+There's no scratch table because this Informix setup doesn't support
+`CREATE TABLE ... (LIKE ...)`.
 
 ### `docker`
 
-Mentioned as an example of a no-config plugin (`docker:` with a null
-value) in [Introduction](../01-introduction.md), but **not implemented
-yet** - only `postgres`, `filesystem`, and `informix` are real,
-registered plugins in Phase 1. An inventory entry naming `docker` will
-fail at job-run time with "no plugin registered for docker".
+Used as an example of a no-config plugin in the
+[Introduction](../01-introduction.md), but **not implemented**. The real
+plugins are `postgres`, `mariadb`, `filesystem`, `logs` and `informix`.
+An inventory entry using `docker` fails at run time with "no plugin
+registered for docker".
 
 ## Retention
 
@@ -239,12 +226,12 @@ retention:
   yearly: 0
 ```
 
-All four fields are non-negative integers, applied once per job (not per
-resource) via the storage provider's retention policy - for Restic, this
-maps to `restic forget --keep-daily/--keep-weekly/--keep-monthly/--keep-yearly`,
-scoped to the job's host via `--host`/`--group-by host,tags` so retention
-never spans unrelated hosts or resources. A policy with every field at `0`
-is refused before it would run an unscoped `forget` against the whole
+All four fields are non-negative integers. Retention runs once per job,
+not per resource. With restic it becomes
+`restic forget --keep-daily/--keep-weekly/--keep-monthly/--keep-yearly`,
+limited to the job's host with `--host` and `--group-by host,tags`, so it
+never touches other hosts or resources. A policy with every field at `0`
+is rejected, since it would otherwise run `forget` against the whole
 repository.
 
 ## Verification Override
@@ -258,17 +245,14 @@ servers:
       target_dir: /tmp/bop-restore-test
 ```
 
-A per-host `verification` block **replaces** `config.yaml`'s global default
-wholesale for that host - it is not merged field-by-field. This is
-deliberate: a bare `enabled: true` with no other fields can't be
-distinguished from "explicitly false" within a partial merge, so an
-override is all-or-nothing. Omit the block entirely to inherit the global
-default unchanged.
+A per-host `verification` block **replaces** the global default for
+that host instead of being merged field by field. With a partial merge
+you can't tell a missing field from an explicit `false`, so it's all or
+nothing. Leave the block out to use the global default.
 
-See [Writing a Plugin](../04-writing-plugins.md#restore-test-support) for
-which plugins currently support this, and `target_dir`'s current status
-(not read by either built-in plugin - see
-[Configuration Reference](configuration.md)).
+[Writing a Plugin](../04-writing-plugins.md#restore-test-support) lists
+which plugins support restore tests. `target_dir` isn't used by any
+plugin yet.
 
 ## Full Example
 

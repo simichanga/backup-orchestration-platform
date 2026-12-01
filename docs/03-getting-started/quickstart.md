@@ -76,22 +76,21 @@ metrics:
 
 ## 5. Trust the Target Host's SSH Key
 
-BOP verifies every SSH connection against a known_hosts file - there is no
-insecure/skip-verification option, so this step is required, not optional.
-Add the target host's key the same way you would for the `ssh` CLI:
+BOP checks every SSH connection against a known_hosts file, and there's
+no option to skip that, so this step is required. Add the host's key the
+same way you would for `ssh`:
 
 ```bash
 ssh-keyscan -H 192.168.1.100 >> /etc/bop/known_hosts
 ```
 
-Verify the fingerprint against the host through a channel you trust (e.g.
-console access, your provisioning tool's output) before trusting it - this
-is the same verification `ssh` itself expects on a first connection.
+Check the fingerprint through something you trust (console access, your
+provisioning tool's output) before relying on it, just like you would on
+a first `ssh` connection.
 
 ## 6. Check Connectivity
 
-Before relying on a scheduled backup to find out something's wrong, confirm
-BOP can actually reach the host:
+Make sure BOP can reach the host before waiting for a scheduled run:
 
 ```bash
 bop health --host prod-db --plugin postgres
@@ -101,10 +100,10 @@ bop health --host prod-db --plugin postgres
 prod-db/postgres: ok
 ```
 
-This runs the same cheap check (`BackupPlugin.Health` - not a full backup)
-each plugin defines: it opens the same SSH connection a real backup would
-and confirms it works. A non-zero exit and an error on stderr means
-something in inventory/SSH/known_hosts setup needs fixing before moving on.
+This runs the plugin's `Health` check, not a backup. It opens the same
+SSH connection a backup would and makes sure it works. If it exits
+non-zero with an error, fix the inventory, SSH or known_hosts setup
+before going further.
 
 ## 7. Run the Controller
 
@@ -147,10 +146,10 @@ abc123    prod-db   postgres   2026-08-04 03:00:05  45MB
 
 ## 9. Test a Restore
 
-BOP can automatically verify recoverability by restoring each backup to a
-scratch location as part of the pipeline. Add a per-host override under
-`prod-db` in inventory.yaml (see [Configuration Reference](configuration.md)
-for the global default):
+BOP can restore each backup to a scratch target as part of the pipeline,
+to prove it actually restores. Turn it on for `prod-db` in
+inventory.yaml (the global default is in the
+[Configuration Reference](configuration.md)):
 
 ```yaml
 servers:
@@ -160,20 +159,16 @@ servers:
       enabled: true
 ```
 
-Both built-in plugins support this fully. The **postgres** plugin
-provisions its own scratch `<database>-bop-verify` database for the
-duration of the test and drops it afterward - `CREATE DATABASE` failing
-because that name is already taken (a real resource collides with it, or a
-previous restore-test crashed before cleaning up) is treated as "not
-created by this run" and refused rather than silently reused, so a
-restore-test never restores into or drops a database it doesn't own. The
-**filesystem** plugin restores into a disposable directory it creates
-itself, the same idea. See
-[Writing a Plugin](../04-writing-plugins.md#restore-test-support) for the
-full contract a plugin needs to support this.
+The **postgres** plugin creates a scratch `<database>-bop-verify`
+database for the test and drops it afterwards. If that name already
+exists (a real database has it, or an earlier test crashed before
+cleaning up), the test refuses to run instead of reusing it. That way a
+restore test never writes to or drops a database it didn't create. The
+**filesystem** plugin does the same with a temporary directory. The
+plugin contract for this is in
+[Writing a Plugin](../04-writing-plugins.md#restore-test-support).
 
-You can always manually restore a snapshot's raw artifact, independent of
-the (optional) automatic verification step above:
+You can also restore a snapshot by hand at any time:
 
 ```bash
 bop restore --snapshot abc123 --target /tmp/restored-db

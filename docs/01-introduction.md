@@ -1,17 +1,17 @@
 # Introduction
 
-Backup Orchestration Platform (BOP) is a distributed orchestration system that
-discovers infrastructure, executes backup workflows, verifies recoverability,
-enforces retention policies, exports observability metrics, and coordinates
-storage providers.
+Backup Orchestration Platform (BOP) finds what needs backing up across
+your infrastructure, runs the backups, checks they can be restored,
+applies retention, exports metrics, and hands the data to a storage
+backend.
 
-BOP is **not** a backup engine. It delegates storage to battle-tested tools like
-Restic while providing an extensible orchestration layer that can support
-heterogeneous infrastructure and future growth.
+BOP is **not** a backup engine. Storage goes to existing tools like
+restic. BOP is the layer on top that decides what runs, when, and whether
+it worked.
 
 ## The Five Core Questions
 
-BOP exists to answer five questions for any piece of infrastructure:
+For any piece of infrastructure, BOP should be able to answer:
 
 1. **What** should be backed up?
 2. **When** should it be backed up?
@@ -19,11 +19,10 @@ BOP exists to answer five questions for any piece of infrastructure:
 4. **Where** should it be stored?
 5. **Can it actually be restored?**
 
-Everything else is a supporting detail.
-
 ## Data → Artifact → Repository
 
-Most backup tools combine three distinct phases into one monolith. BOP separates them:
+A lot of backup tooling mixes these three stages together. BOP keeps them
+apart:
 
 ```
 Data                Artifact                  Repository
@@ -31,45 +30,45 @@ Data                Artifact                  Repository
  filesystem)          snapshot stream)          S3 bucket)
 ```
 
-- **Plugins** create artifacts from data.
-- **Storage providers** store artifacts into repositories.
-- The **Controller** orchestrates the workflow end-to-end.
+- **Plugins** turn data into artifacts.
+- **Storage providers** put artifacts into repositories.
+- The **controller** runs the workflow from start to finish.
 
-Separation means you can change any layer independently. A new database plugin
-does not force a storage rewrite. A new storage backend does not require
-touching backup logic. The controller never needs to know how PostgreSQL works.
-It only calls `Backup()`.
+Each layer can change on its own. A new database plugin doesn't touch
+storage, and a new storage backend doesn't touch backup logic. The
+controller has no idea how PostgreSQL works. It just calls `Backup()`.
 
 ## Why Build BOP?
 
-Current backup approaches fall into two patterns:
+Most setups I've seen fall into one of two camps:
 
-1. **Script → Storage** - fragile, hard to scale, no discoverability.
-2. **Agent → Backup Server** - vendor-locked, complex, often lacks a unified view.
+1. **Script → storage**: cron jobs and shell scripts. Fragile, hard to
+   scale, and nobody knows what's actually covered.
+2. **Agent → backup server**: a commercial product with agents on every
+   host. Works, but it's vendor-locked, complex, and rarely gives one view
+   across everything.
 
-Neither scales well across heterogeneous environments. As infrastructure grows,
-requirements quickly become more complex:
+Neither works well once the environment gets mixed:
 
 - Databases: PostgreSQL, MySQL, MariaDB, Informix, MongoDB, Redis
 - Containers: Docker, Kubernetes
-- Filesystems: Linux, Windows, NAS, Object Storage
+- Filesystems: Linux, Windows, NAS, object storage
 
-The orchestration layer - scheduling, inventory, verification, policy - becomes
-the hard part. BOP makes orchestration the product.
+At that point the hard part isn't taking a backup. It's the scheduling,
+inventory, verification and policy around it. That's what BOP focuses on.
 
 ## Core Principles
 
 ### 1. Orchestration First
 
-BOP owns the workflow. It does **not** own storage. Storage is accessed through
-a well-defined interface. Initially that interface is backed by Restic. Later
-it could be Borg, MinIO, S3, or a custom provider - no architectural change
-required.
+BOP owns the workflow, not the storage. Storage sits behind an interface.
+Today that's restic. It could be Borg, MinIO or S3 later without
+changing the architecture.
 
 ### 2. Everything is a Plugin
 
-No hardcoded logic for any data source. Every backup source implements the same
-contract:
+There's no hardcoded logic for any data source. Every source implements
+the same contract:
 
 ```go
 BackupPlugin interface {
@@ -82,23 +81,24 @@ BackupPlugin interface {
 }
 ```
 
-The controller treats all plugins identically, whether PostgreSQL, Docker, or a
-custom application.
+The controller treats every plugin the same way.
 
-`Verify()` is a **structural sanity check**, not a duplicate of storage-level
-integrity checking or a restore test. It runs immediately after `Backup()`,
-before the artifact is checksummed, encrypted, or uploaded, and answers "is
-this artifact well-formed" (e.g. is the dump file parseable, is the tar stream
-not truncated) as cheaply as possible. This gives BOP three distinct, cheapest-first
-verification tiers:
+`Verify()` is a quick **structural check**. It's not an integrity check of
+the stored data and it's not a restore test. It runs right after
+`Backup()`, before checksumming, encryption or upload, and asks "does
+this artifact look right?" (is the dump parseable, is the tar complete).
+Together with the other two checks, that gives three levels, cheapest
+first:
 
-1. `plugin.Verify()` - is the artifact well-formed? (local, milliseconds)
-2. `StorageProvider.Verify()` - did it survive the trip to storage? (checksums, repo integrity)
-3. Restore test (`plugin.Restore()` into a temp location) - can it actually be restored? (expensive, run less often)
+1. `plugin.Verify()`: is the artifact well-formed? (local, milliseconds)
+2. `StorageProvider.Verify()`: did it arrive in storage intact?
+   (checksums, repository integrity)
+3. Restore test (`plugin.Restore()` into a temporary target): can it
+   actually be restored? (expensive, run less often)
 
 ### 3. Storage is Abstract
 
-Storage providers also share a contract:
+Storage providers share a contract too:
 
 ```go
 StorageProvider interface {
@@ -111,12 +111,12 @@ StorageProvider interface {
 }
 ```
 
-Today: ResticProvider. Tomorrow: BorgProvider, S3Provider, etc.
+The only implementation right now is `ResticProvider`.
 
 ### 4. Inventory Driven
 
-Infrastructure is never discovered from shell scripts. A single inventory.yaml
-defines all hosts, plugins, retention policies, and credentials.
+Hosts aren't discovered by shell scripts. One `inventory.yaml` lists the
+hosts, plugins, retention policies and credentials.
 
 Example:
 
@@ -140,24 +140,16 @@ servers:
       docker:
 ```
 
-`plugins` is a map, not a list: a plugin with no configuration (like `docker`
-above) has a null value, and a plugin that needs configuration (like
-`postgres`) nests it under a `config` key - see the [Quickstart](03-getting-started/quickstart.md)
-for a worked example.
+`plugins` is a map, not a list. A plugin with no settings (like `docker`
+above) has a null value. A plugin with settings puts them under `config`.
+The [Quickstart](03-getting-started/quickstart.md) has a full example.
 
-Adding a new server means adding a YAML entry - not changing code. The
-inventory format is designed to evolve from flat files to a database or
-Kubernetes CRDs without changing the controller.
+Adding a server is a YAML change, not a code change. The format could
+later move to a database or Kubernetes CRDs without the controller
+noticing.
 
 ## Non-Goals
 
-- BOP does not implement its own backup storage engine.
-
-- BOP does not replace Restic, Borg, or similar tools - it builds on them.
-
-- BOP does not provide a GUI in its initial release (a web UI is planned).
-
-- BOP is not an all-in-one backup appliance.
-
-With these principles in place, BOP scales from two VMs to hundreds of nodes
-without redesigning its core.
+- BOP doesn't implement its own storage engine.
+- BOP doesn't replace restic, Borg or similar tools. It builds on them.
+- BOP isn't an all-in-one backup appliance.

@@ -1,28 +1,31 @@
 # BOP ops console
 
-The browser UI for BOP's HTTP API - see [docs/05-operations.md](../docs/05-operations.md#http-api-and-web-ui)
-for what it's for and how it's served in production. This directory is
-the source; the build output feeds `internal/webui`'s `//go:embed`
-directive directly (`vite.config.ts` writes to `../internal/webui/dist`),
-so `bop controller` can serve the whole thing itself with no separate
-deploy or Node.js runtime required.
+The browser UI for BOP's HTTP API. See
+[docs/05-operations.md](../docs/05-operations.md#http-api-and-web-ui) for
+how it's served in production.
 
-Stack: React + TypeScript + Vite, react-router for client-side routing,
-plain CSS Modules (no Tailwind/component library) so the design stays
-deliberate rather than templated. No backend framework opinions apply
-here - this only ever talks to BOP's own `/v1/*` REST API, same-origin.
+This directory is the source. `vite.config.ts` writes the build to
+`../internal/webui/dist`, which `internal/webui` embeds with
+`//go:embed`. That way `bop controller` serves the UI itself, with no
+separate deployment or Node.js runtime.
+
+Stack: React, TypeScript, Vite, react-router, and plain CSS Modules. I
+skipped Tailwind and component libraries to keep full control over the
+look. The UI only talks to BOP's own `/v1/*` API on the same origin.
 
 ## Design
 
-Dark-first "vault ledger" concept: dense, information-forward tables
-rather than card grids, IBM Plex Sans/Mono for UI chrome and data, and a
-Fraunces display face used sparingly for headings. The signature element
-is the "seal" ring (`src/components/Seal.tsx`) shown on a job's detail
-page - its fill tier is derived directly from which of BOP's real
-verification events (`ArtifactCreated` / `RepositoryVerificationCompleted`
-/ `RestoreVerificationCompleted`) have actually fired for that job, not
-decorative. Fonts are self-hosted (`@fontsource`, latin subset only) since
-this can run on an internal/airgapped network - nothing loads from a CDN.
+Dark theme, built around dense tables instead of card grids. IBM Plex
+Sans/Mono for the interface and data, Fraunces for headings.
+
+The job detail page shows a "seal" ring (`src/components/Seal.tsx`). How
+much of it fills in depends on which verification events have fired for
+that job: `ArtifactCreated`, `RepositoryVerificationCompleted` and
+`RestoreVerificationCompleted`. It's driven by real data, not just
+decoration.
+
+Fonts are self-hosted with `@fontsource` (latin subset only), so the UI
+works on an air-gapped network without a CDN.
 
 ## Developing
 
@@ -32,10 +35,10 @@ npm run dev
 ```
 
 The dev server proxies `/v1` to `http://127.0.0.1:9091` (see
-`vite.config.ts`) - run a real `bop controller` with `api.enabled: true`
-alongside it rather than mocking the API. Auth is a bearer token pasted
-into the connect screen and held in `sessionStorage` for that tab only -
-see `src/state/auth.tsx` and `src/api/client.ts`.
+`vite.config.ts`), so run a real `bop controller` with
+`api.enabled: true` next to it. There's no mock API. You log in by pasting
+a bearer token, which is kept in `sessionStorage` for that tab only (see
+`src/state/auth.tsx` and `src/api/client.ts`).
 
 ## Building
 
@@ -43,10 +46,10 @@ see `src/state/auth.tsx` and `src/api/client.ts`.
 npm run build
 ```
 
-Writes to `../internal/webui/dist`. From the repo root, `make build-web`
-does the same (`npm ci && npm run build`); `make build` runs it
-automatically before compiling the Go binary. **Commit the result** after
-changing anything under `web/` - `internal/webui/dist` is checked in
-deliberately (same discipline as any generated/vendored file) so
-`go build`/`go install` work standalone with no Node.js installed. CI
-rebuilds the frontend and fails if the committed `dist` doesn't match.
+This writes to `../internal/webui/dist`. From the repo root,
+`make build-web` does the same (`npm ci && npm run build`), and
+`make build` runs it before compiling the Go binary.
+
+**Commit the output** after changing anything under `web/`. The built
+files are checked in so `go build` and `go install` work without Node.js.
+CI rebuilds the frontend and fails if the committed `dist` doesn't match.

@@ -4,296 +4,272 @@
 
 ![](resources/high-level-systems-diagram.png)
 
-Each layer owns exactly one responsibility:
+Each layer has one job:
 
-- **Inventory**: defines *what* should be backed up, *when*, and with *which* policies.
-- **Scheduler**: creates backup jobs based on inventory rules; never performs backups.
-- **Controller**: reads jobs, loads plugins, executes workflows, coordinates storage, emits events.
-- **Plugin Engine**: executes a plugin's `Discover()`, `Backup()`, `Restore()`, `Verify()` contracts.
-- **Storage Provider**: stores and retrieves artifacts, enforces retention, verifies integrity.
-- **Metadata Service**: records snapshots, artifacts, restore jobs, and events.
-- **API**: exposes the controller and metadata for external consumption.
-- **Event System**: emits structured events at every lifecycle step.
+- **Inventory**: *what* to back up, *when*, and under *which* policies.
+- **Scheduler**: creates jobs from the inventory. It never runs a backup
+  itself.
+- **Controller**: takes jobs, calls plugins, runs the workflow, talks to
+  storage, emits events.
+- **Plugin Engine**: runs a plugin's `Discover()`, `Backup()`,
+  `Restore()` and `Verify()`.
+- **Storage Provider**: stores and retrieves artifacts, applies
+  retention, checks integrity.
+- **Metadata Service**: records jobs, snapshots and events.
+- **API**: exposes the controller and metadata to other tools.
+- **Event System**: emits a structured event at every step.
 
 ## Component Responsibilities
 
 ### Inventory
 
-Inventory is the source of truth for all infrastructure. It describes:
+The inventory is the source of truth for infrastructure. It covers:
 
-- Hosts (IP, SSH credentials, labels)
-- Plugin assignments (which plugins run on each host)
+- Hosts (address, SSH credentials, labels)
+- Which plugins run on each host
 - Retention policies (daily/weekly/monthly/yearly)
 - Schedules (cron expressions)
-- Capabilities (e.g., “this host can only run filesystem backups”)
+- Capabilities (e.g. "this host only gets filesystem backups")
 
-Inventory is initially YAML‑based, later migratable to a database or Kubernetes
-CRDs. The controller reads inventory and builds an internal execution plan.
+It's a YAML file for now, and could move to a database or Kubernetes
+CRDs later. The controller reads it and builds an execution plan.
 
 ### Scheduler
 
-The scheduler's only job is to create jobs at the right time. A job is a
-request to back up a specific host‑plugin combination with a specific retention
-profile.
+The scheduler only creates jobs at the right time. A job means "back up
+this host with this plugin, using this retention profile."
 
-Jobs are placed into a `Queue` (a port/interface, per the hexagonal
-architecture standard below). The controller then picks up jobs and processes
-them. This decoupling allows:
+Jobs go into a `Queue`, which is an interface (see Engineering Standards
+below). The controller picks them up from there. Keeping the two apart
+leaves room for:
 
-- Concurrency control (limit how many jobs run simultaneously)
-- Priority queuing (production databases before file shares)
-- Maintenance window awareness
-- Dependency scheduling (e.g., “back up filesystem after the database dump”)
+- Limiting how many jobs run at once
+- Priorities (production databases before file shares)
+- Maintenance windows
+- Dependencies (e.g. "back up the filesystem after the database dump")
 
-**Phase 1**: the scheduler runs in-process within the controller binary, and
-`Queue` is backed by an in-memory implementation - single binary, no external
-dependencies. Because `Queue` is an interface rather than a concrete data
-structure, later phases (a shared queue via NATS/Redis, for multi-controller
-deployments - see Scalability Model) are a new adapter, not a redesign of the
-scheduler or controller.
+Right now the scheduler runs inside the controller process and the
+`Queue` is in memory, so it's one binary with no external dependencies.
+Because `Queue` is an interface, a shared queue (NATS, Redis) for
+multiple controllers would be a new adapter rather than a redesign.
 
-**Phase 1 implementation notes**: the scheduler (`internal/scheduler`) parses
-each inventory server's `schedule` field as a standard 5-field cron
-expression (via `robfig/cron`) and validates all of them at startup - a bad
-expression fails `bop controller` immediately rather than silently never
-firing. A server with no `schedule` is skipped and stays manual-only,
-triggered with `bop backup`. Each tick creates one job per plugin configured
-on that server (a host running both `postgres` and `filesystem` gets two
-jobs, not one), persists each as `queued` before enqueueing (see the `Queue`
-durability contract above), and emits `BackupRequested`.
+**How it works today**: `internal/scheduler` reads each server's
+`schedule` field as a standard 5-field cron expression (using
+`robfig/cron`). All schedules are validated at startup, so a typo makes
+`bop controller` fail immediately instead of silently never running. A
+server with no `schedule` is manual-only (`bop backup`). Each tick
+creates one job per plugin on the server (a host with `postgres` and
+`filesystem` gets two jobs), saves each job as `queued` in metadata
+before putting it on the queue, and emits `BackupRequested`.
 
-`bop controller` runs a single serial consumer that drains the `Queue` and
-processes one job at a time - not a worker pool. This is deliberate for
-Phase 1: `ApplyRetention`'s `restic forget --prune` takes an exclusive
-repository lock, so concurrent jobs against the same repository would
-collide on it. `controller.concurrency` is documented but not yet enforced;
-honoring it requires a per-repository lock or prune-serialization strategy
-that a future phase's worker pool will need to add. On startup,
-`bop controller` also re-enqueues any job still in the metadata service's
-`queued` state (from a previous run's crash or a full `Queue`) before
-starting the scheduler and consumer, so the durability contract's recovery
-promise is actually kept rather than aspirational.
+`bop controller` processes jobs one at a time with a single consumer.
+That's on purpose: retention runs `restic forget --prune`, which takes an
+exclusive lock on the repository, so parallel jobs on the same repository
+would fight over it. `controller.concurrency` exists in the config but
+isn't enforced yet. A worker pool will need per-repository locking first.
+
+On startup, `bop controller` re-queues any job still marked `queued` in
+metadata (left over from a crash or a full queue) before starting the
+scheduler. That's what makes the metadata database, not the in-memory
+queue, the real record of pending work.
 
 ### Controller
 
-The controller is the brain. It loops over the queue, and for each job:
+The controller loops over the queue. For each job it:
 
 1. Reads the inventory entry for the host and plugin.
-2. Instantiates the appropriate plugin (via the Plugin Engine).
-3. Calls `plugin.Discover()` to identify resources.
-4. For each resource, calls `plugin.Backup()` → obtains an **artifact**.
-5. Calls `plugin.Verify()` as a structural sanity check on the artifact (fails fast, before any expensive work happens).
-6. Computes a checksum of the artifact.
-7. (Optional) Encrypts the artifact.
-8. Passes the artifact to the configured storage provider (`Store()`).
-9. Records metadata (snapshot ID, host, plugin, timestamps, size, checksum).
+2. Gets the plugin from the Plugin Engine.
+3. Calls `plugin.Discover()` to find resources.
+4. For each resource, calls `plugin.Backup()` to produce an **artifact**.
+5. Calls `plugin.Verify()` as a quick structural check, failing early
+   before any expensive work.
+6. Computes a checksum.
+7. Optionally encrypts the artifact.
+8. Hands it to the storage provider (`Store()`).
+9. Records metadata (snapshot ID, host, plugin, timestamps, size,
+   checksum).
 10. Runs `StorageProvider.Verify()` to confirm the snapshot is intact.
-11. Optionally runs `plugin.Restore()` into a temp location to test recoverability.
-12. Applies retention policies.
-13. Emits events and exports metrics.
+11. Optionally runs `plugin.Restore()` into a temporary target to test
+    the restore.
+12. Applies retention.
+13. Emits events and metrics.
 
-Note: the [Backup Job Lifecycle diagram](#backup-job-lifecycle) below predates
-this three-tier verification split and should be regenerated to add the
-`plugin.Verify()` step between "Artifact Creation" and "Checksum".
+The [Backup Job Lifecycle diagram](#backup-job-lifecycle) below is older
+than the `plugin.Verify()` step and still needs that step added between
+"Artifact Creation" and "Checksum".
 
 The controller never knows how PostgreSQL dumps data. It only calls the
-plugin's methods. This design lets you add new databases without touching a
-single line of controller code.
+plugin's methods, so adding a database means no controller changes.
 
 ### Plugin Engine
 
-Each plugin implements the `BackupPlugin` interface. Plugins are invoked
-through a registry, which decouples "what plugin runs" from "how it runs":
+Every plugin implements `BackupPlugin` and is looked up through a
+registry:
 
-- **Phase 1**: core plugins (postgres, filesystem) are compiled directly into
-  the `bop` binary and registered in-process. No separate install step.
-- **Later**: the registry can resolve plugins as external binaries/processes
-  (scanning `plugins.dir`) for isolation and third-party/out-of-tree plugins -
-  see [docs/07-out-of-process-plugins.md](07-out-of-process-plugins.md) for a
-  concrete, not-yet-implemented design proposal.
+- **Now**: plugins (postgres, mariadb, filesystem, logs, informix) are
+  compiled into the `bop` binary and registered at startup.
+- **Later**: the registry could load plugins as separate processes from
+  `plugins.dir`, for isolation and third-party plugins. The design is in
+  [docs/07-out-of-process-plugins.md](07-out-of-process-plugins.md) but
+  isn't built.
 
-Because plugin authors only ever implement the `BackupPlugin` interface, this
-transition doesn't change plugin code - only the Plugin Engine's resolution
-strategy. Plugins receive credentials and configuration from the inventory.
-They return artifacts and metadata. Plugins are independently versioned.
+Plugin code wouldn't change for that move, only how the engine finds
+plugins. Plugins get credentials and settings from the inventory and
+return artifacts and metadata.
 
 ### Storage Provider
 
-The storage provider is an abstraction over the backup repository. The initial
-implementation wraps Restic. Future implementations could wrap Borg, MinIO, or
-S3 directly. The interface (`Store`, `Retrieve`, `Verify`, `Delete`,
-`Snapshots`, `ApplyRetention`) is the only thing the controller knows.
-
-This means you can change storage backends without altering any plugin or
-controller code.
+The storage provider wraps the backup repository. The only
+implementation wraps restic. The interface (`Store`, `Retrieve`,
+`Verify`, `Delete`, `Snapshots`, `ApplyRetention`) is all the controller
+sees, so switching backends wouldn't touch plugins or the controller.
 
 ### Metadata Service
 
-The metadata service stores information *about* backups, not the backup data
-itself. It records:
+The metadata service stores information *about* backups, not the data.
+It records:
 
-- Hosts and their inventory definitions
-- Plugin executions (start, end, status)
-- Snapshot IDs, sizes, checksums
-- Restore operations
+- Job runs (start, end, status)
+- Snapshot IDs, sizes and checksums
 - Verification results
 - Events
 
-Initially backed by SQLite, the service can scale to PostgreSQL for multi‑node
-deployments. This data is essential for auditing, reporting, and dashboards.
+It runs on SQLite or PostgreSQL (`metadata.driver`). PostgreSQL is what
+multiple controllers would eventually share.
 
-**Crash recovery (Phase 1 default):** on controller startup, any job whose
-recorded status is still `in_progress` from a previous run is marked `failed`,
-not resumed. Resuming a partially-executed job safely (mid-upload, mid-verify)
-is real complexity that isn't worth building until the fail-and-let-the-
-scheduler-retry behavior has proven insufficient in practice.
+**Crash recovery**: on startup, any job still marked `in_progress` from
+the previous run is marked `failed` and not resumed. Safely resuming a
+job that died mid-upload or mid-verify is a lot of complexity, and
+letting the next scheduled run retry has been good enough so far.
 
 ### API
 
-The API exposes the controller and metadata. The original design called for
-**gRPC** with a REST gateway; endpoints were meant to allow:
+The original plan was gRPC with a REST gateway, covering:
 
-- Listing inventory and statuses
+- Listing inventory and status
 - Triggering ad‑hoc backups
 - Starting restores
-- Querying snapshot history
-- Viewing events and metrics
+- Snapshot history
+- Events and metrics
 
-**Phase 1 implementation notes** (v1 scope, decided 2026-08-05, extended
-2026-08-05 same day): REST only - gRPC is deferred until something
-actually needs it, not built speculatively alongside REST. Auth is a
-static bearer token (`api.tokens_file`/`api.token_env`, same file-or-env
-delivery every other BOP secret uses) - no anonymous access, no OIDC/mTLS
-yet. "Viewing events" is implemented as `GET /v1/events` (optional
-`?job_id=`/`?host=` filters, `?limit=` capped at 1000 - see the Event
-System section below for the durable store behind it).
+**What's built**: REST only. I left gRPC out until something needs it.
+Auth is a static bearer token (`api.tokens_file` or `api.token_env`,
+delivered the same way as BOP's other secrets). There's no anonymous
+access and no OIDC/mTLS yet. Events are available at `GET /v1/events`
+with optional `?job_id=` and `?host=` filters and a `?limit=` capped at
+1000.
 
-"Triggering ad-hoc backups" is implemented as `POST /v1/backups` - the
-one mutating endpoint built so far. It requires a *separate* token scope
-(`api.write_tokens_file`/`api.write_token_env`, optional - unset means no
-write access exists at all, not "any read token now also works"): read
-access alone was already provisioned before this endpoint existed, and
-silently upgrading its power on a BOP upgrade would be a surprising
-privilege escalation for whoever holds a read token. A write token also
-grants read access - write is a superset, not a separate track. "Starting
-restores" is still CLI-only (`bop restore`) - a deliberately narrower v1
-scope than the original design's full endpoint list; restore is
-higher-stakes than trigger-backup and gets its own scoping round later
-rather than shipping alongside it by default. See
-[docs/05-operations.md](05-operations.md#http-api-and-web-ui) for the
-concrete request/response shapes and the read/write token split in
-detail. `internal/api` implements all of this; see
-[Configuration Reference](03-getting-started/configuration.md) for the
-`api.*` config block.
+`POST /v1/backups` triggers an ad-hoc backup. It needs a **separate
+write token** (`api.write_tokens_file` or `api.write_token_env`). If no
+write token is configured, there's no write access at all. I split it
+this way because read tokens were already handed out before this
+endpoint existed, and an upgrade quietly giving them the power to start
+jobs would be a privilege escalation. A write token can also read.
 
-A browser UI (`web/`, see its README) is a client of this same API and
-nothing more - it holds no server-side state or auth of its own, and
-`internal/api` has no notion that it exists beyond mounting its built,
-embedded assets (`internal/webui`) at `/`. Anything the UI can do, the
-API already allowed; the UI added no new capability or attack surface,
-only a way to reach the existing one without curl.
+`PUT /v1/hosts/{host}/plugins/{plugin}/config` (per-host plugin
+settings) is the other write endpoint. Restores are still CLI-only
+(`bop restore`). They're higher-risk than triggering a backup, so they
+get their own design pass later.
+
+Request and response formats are in
+[docs/05-operations.md](05-operations.md#http-api-and-web-ui). The
+`api.*` settings are in the
+[Configuration Reference](03-getting-started/configuration.md).
+
+The web UI (`web/`) is just another client of this API. It has no
+server-side state or auth of its own, and `internal/api` only knows about
+it to the extent of serving its static files at `/`. The UI can't do
+anything the API doesn't already allow.
 
 ### Event System
 
-Every meaningful action emits a structured event. Example event flow for a
+Every meaningful step emits a structured event. Example flow for one
 backup job:
 
 ![](resources/event-system-flow.png)
 
-Events are written to a log and pushed to subscribers (e.g., a notification
-system, metrics pipeline, or audit trail). They require zero extra engineering
-inside plugins – the controller emits them automatically.
+Events go to the log and to any other subscribers (notifications,
+metrics, audit). Plugins don't need to do anything for this, since the
+controller emits events itself.
 
-**Phase 1 implementation notes**: the documented core backup pipeline
-(see the Scalability Model diagram) includes a `Metrics/Events` step at
-every phase, so `internal/metrics` is Phase 1 scope, not deferred.
-`metrics.Publisher` is exactly another `events.Publisher` subscriber
-alongside `LogPublisher`, wired into the same `events.Multi` fan-out - so,
-per the paragraph above, recording metrics needed zero extra
-instrumentation calls inside the controller or plugins. It exposes
-`bop_jobs_total{host,plugin,status}`, `bop_job_duration_seconds{host,plugin}`,
-`bop_artifacts_created_total{host,plugin}`, `bop_retention_applied_total{host}`,
-and `bop_restore_verifications_completed_total{host,plugin}` on
-`metrics.port`/`metrics.path` (default `:9090/metrics`), served by
-`bop controller` for as long as it runs - one-shot commands (`bop backup`,
-etc.) still record into a registry, but nothing serves it since the
-process exits immediately after.
+All subscribers hang off one `events.Multi` fan-out, so adding one never
+touches the controller or plugins:
 
-**Durable event storage** (added 2026-08-05): `metadata.EventPublisher` is
-a third `events.Publisher` subscriber in the same `events.Multi` fan-out,
-persisting every event to an `events` table via `metadata.Store` - the
-same zero-extra-instrumentation property applies. Unlike `jobs`/
-`snapshots` (one row per job, never pruned), events fire many times per
-job, so the table is bounded by age: `metadata.event_retention` (default
-30 days) plus a periodic pruner (`internal/cli`'s `runEventPruner`, hourly,
-plus once immediately on `bop controller` startup so a controller that was
-down doesn't wait a full interval to catch up). Readable via
-`metadata.Store.ListEventsPage` (job/host filters, a caller-supplied
-limit) or, over the network, `GET /v1/events` (see the API section above),
-which enforces its own default/max limit rather than trusting every
-caller to pass one.
+- `events.LogPublisher` writes structured logs.
+- `metrics.Publisher` turns events into Prometheus metrics:
+  `bop_jobs_total{host,plugin,status}`,
+  `bop_job_duration_seconds{host,plugin}`,
+  `bop_artifacts_created_total{host,plugin}`,
+  `bop_retention_applied_total{host}` and
+  `bop_restore_verifications_completed_total{host,plugin}`. They're
+  served on `metrics.port`/`metrics.path` (default `:9090/metrics`) while
+  `bop controller` runs. One-shot commands like `bop backup` record them
+  too, but exit before anything could scrape them.
+- `metadata.EventPublisher` saves every event to the `events` table.
+  Jobs and snapshots are one row each and never pruned, but there are
+  many events per job, so events are pruned by age:
+  `metadata.event_retention` (default 30 days). `runEventPruner` in
+  `internal/cli` runs hourly, and once at startup so a controller that
+  was down catches up straight away. Events can be read with
+  `metadata.Store.ListEventsPage` or `GET /v1/events`, which applies its
+  own default and maximum limit.
 
 ## Backup Job Lifecycle
 
-Every backup passes through the same pipeline, enforced by the controller:
+Every backup goes through the same pipeline, enforced by the controller:
 
 ![](resources/backup-job-lifecycle.png)
 
-No plugin may bypass steps. This ensures consistent behaviour across every
-data source.
+No plugin can skip steps, so every data source behaves the same way.
 
 ## Scalability Model
 
-BOP's architecture scales incrementally.
+The architecture is meant to grow in stages:
 
 ![](resources/scalability-model.png)
 
-At every phase, the core backup pipeline remains unchanged.
+The core pipeline stays the same at every stage.
 
-Multi-controller/HA (the "one controller host is a single point of
-failure" gap referenced throughout this doc and
-`docs/05-operations.md`'s Known Operational Behavior section) has a
-concrete, not-yet-implemented design proposal:
+Running multiple controllers (today one controller host is a single
+point of failure, see the Known Operational Behavior section of
+`docs/05-operations.md`) is designed but not built:
 [docs/06-high-availability.md](06-high-availability.md).
 
 ## Kubernetes Migration Path
 
-- Today: Plugins produce artifacts from local Docker volumes or SSH files.
-- Tomorrow: Plugins can leverage CSI snapshots for persistent volumes. The
-  artifact becomes a snapshot ID. The controller, scheduler, and storage
-  interface remain exactly the same.
-
-This design ensures BOP can evolve with infrastructure without rewriting its
-core.
+- Today: plugins produce artifacts from local Docker volumes or over SSH.
+- Later: plugins could use CSI snapshots for persistent volumes, where
+  the artifact is a snapshot ID. The controller, scheduler and storage
+  interface wouldn't change.
 
 ## Engineering Standards
 
-- **Hexagonal Architecture:** Ports (interfaces) and adapters (implementations).
-- **Dependency Injection:** All components receive their dependencies explicitly.
-- **SOLID Principles:** Interface‑first, small focused types.
-- **Structured Logging:** JSON/structured logs for easy ingestion.
-- **Idempotent Operations:** Restore, verify, and retention can be re‑run safely.
-- **Semantic Versioning:** Backward‑compatible Plugin SDK.
-- **Comprehensive Testing:** Unit, integration, and end‑to‑end tests with Testcontainers.
+- **Hexagonal architecture**: ports (interfaces) and adapters
+  (implementations).
+- **Dependency injection**: components get their dependencies passed in.
+- **Small, focused interfaces.**
+- **Structured logging**: JSON logs via `log/slog`.
+- **Idempotent operations**: restore, verify and retention are safe to
+  re-run.
+- **Testing**: unit tests, plus integration runs against real hosts,
+  containers and a real PostgreSQL in CI.
 
 ## Technology Stack
 
-| Layer             | Technology                |
-|-------------------|---------------------------|
-| Language          | Go 1.25+                  |
-| CLI               | Cobra                     |
-| Configuration     | Viper                     |
-| API               | gRPC + REST gateway       |
-| Serialization     | Protocol Buffers          |
-| Metadata          | SQLite → PostgreSQL       |
-| DB codegen (recommended) | SQLC for type-safe queries |
-| Logging           | `slog` or `zap`           |
-| Metrics           | Prometheus                |
-| Tracing           | OpenTelemetry             |
-| Scheduler         | Custom cron + job queue   |
-| Storage           | Restic via abstraction    |
-| SSH               | `golang.org/x/crypto/ssh` |
-| Testing           | Go test + Testcontainers  |
-| CI                | GitHub Actions            |
-| Containers        | Docker                    |
-| Future Orchestr.  | Kubernetes                |
+| Layer             | Technology                          |
+|-------------------|-------------------------------------|
+| Language          | Go 1.25+                            |
+| CLI               | Cobra                               |
+| Configuration     | Viper + YAML                        |
+| API               | REST (net/http)                     |
+| Metadata          | SQLite (modernc) or PostgreSQL (pgx)|
+| Logging           | `log/slog`                          |
+| Metrics           | Prometheus                          |
+| Scheduler         | `robfig/cron` + job queue           |
+| Storage           | restic, behind an interface         |
+| SSH               | `golang.org/x/crypto/ssh`           |
+| Informix agent    | gRPC                                |
+| Web UI            | React, TypeScript, Vite             |
+| Testing           | Go test, Vitest                     |
+| CI / releases     | GitHub Actions                      |
+| Containers        | Docker                              |

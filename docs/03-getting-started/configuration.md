@@ -42,41 +42,33 @@ controller:
 scheduler:
   cron_location: "Local"     # Timezone for cron expressions
 
-# SSH host key verification for the postgres and filesystem plugins.
-# Every connection is checked against known_hosts_file - there is no
-# insecure/skip-verification option. Populate it the same way you would
-# for the ssh CLI, e.g.:
+# SSH host key checking for the SSH-based plugins. Every connection is
+# checked against known_hosts_file and there's no option to skip it.
+# Fill it in the same way you would for ssh, e.g.:
 #   ssh-keyscan -H your-host >> /etc/bop/known_hosts
 ssh:
   known_hosts_file: /etc/bop/known_hosts
 
 # Metadata database
 metadata:
-  # "sqlite" (default, single-controller only - a local file, zero setup)
-  # or "postgres" (required for multi-controller HA, see
-  # docs/06-high-availability.md - every controller process needs to see
-  # the same jobs/snapshots/events tables, which a local SQLite file can't
-  # provide). A single-controller deployment can also point at Postgres if
-  # preferred; SQLite remains fully supported either way, this isn't a
-  # deprecation.
+  # "sqlite" (default): a local file, no setup, one controller only.
+  # "postgres": needed if you ever run multiple controllers (see
+  # docs/06-high-availability.md), but works fine for a single one too.
   driver: sqlite
   # sqlite: a filesystem path, or ":memory:" for tests.
   # postgres: a standard connection string, e.g.
   #   postgres://user:password@host:5432/dbname
   dsn: /var/lib/bop/metadata.db
-  # How long persisted events (see docs/02-architecture.md#event-system)
-  # are kept before a periodic background pruner deletes them. Unlike
-  # jobs/snapshots, events fire many times per job, so this table is
-  # bounded by age rather than left to grow unbounded.
+  # How long stored events are kept before the background pruner deletes
+  # them (see docs/02-architecture.md#event-system). There are many events
+  # per job, so they're pruned by age. Jobs and snapshots are kept.
   event_retention: 720h      # 30 days
 
-# Optional HTTP API (off by default - the CLI covers Phase 1's actual
-# needs). v1 is REST-only - see docs/02-architecture.md#api. Every request
-# needs a bearer token; exactly one of tokens_file/token_env is required
-# when enabled. tokens_file/token_env are read-only; write_tokens_file/
-# write_token_env are optional and separately grant POST /v1/backups
-# (BOP's one mutating endpoint) - leaving both unset keeps the API
-# entirely read-only. See docs/05-operations.md#http-api.
+# Optional REST API, off by default (see docs/02-architecture.md#api).
+# Every request needs a bearer token. When enabled, set exactly one of
+# tokens_file/token_env (read access). write_tokens_file/write_token_env
+# are optional and allow triggering backups and editing plugin settings.
+# Leave them unset for a read-only API. See docs/05-operations.md#http-api-and-web-ui.
 api:
   enabled: false
   addr: ":9091"
@@ -96,14 +88,12 @@ logging:
 # Verification defaults (global default; can be overridden per host in inventory.yaml)
 verification:
   enabled: false
-  # target_dir is currently not read by either plugin's restore-test path
-  # (each plugin picks its own scratch location internally) - kept here
-  # since it's part of the documented schema, not because it has an effect
-  # yet. See docs/04-writing-plugins.md#restore-test-support.
+  # target_dir is not used yet: each plugin picks its own scratch location.
+  # See docs/04-writing-plugins.md#restore-test-support.
   target_dir: /tmp/bop-verify
 
-# Plugin registry (unused in Phase 1 - core plugins ship compiled into the
-# bop binary; this is for future third-party/out-of-tree plugins)
+# Plugin registry. Not used yet: all plugins are compiled into the binary.
+# Reserved for loading external plugins later.
 plugins:
   dir: /usr/local/lib/bop/plugins   # Directory with plugin binaries
   allow_unsigned: false             # Require signed plugins
@@ -125,16 +115,15 @@ BOP_CONTROLLER_CONCURRENCY=6
 
 ## CLI Flags
 
-Flags take highest precedence over the config file and environment
-variables. Today that's just one flag, present on every subcommand:
+Flags override both the config file and environment variables. There's
+currently one, available on every subcommand:
 
 ```bash
 bop controller --config /etc/bop/config.yaml
 ```
 
-There is no `--log-level` (or other per-key) flag yet - set
-`logging.level` in `config.yaml` or via `BOP_LOGGING_LEVEL` instead. Run
-`bop controller --help` for the current flag list.
+There's no `--log-level` flag yet. Set `logging.level` in `config.yaml`
+or use `BOP_LOGGING_LEVEL`. `bop controller --help` lists the flags.
 
 ## Inventory File Structure
 
@@ -154,27 +143,23 @@ servers:
 
 ## Secrets Management
 
-Never store a plaintext secret value in `inventory.yaml` or `config.yaml`.
-Every secret BOP touches - the postgres/informix plugins' database
-passwords, the restic repository password, the API's bearer tokens - is
-delivered one of
-two ways, your choice per secret:
+Don't put plaintext secrets in `inventory.yaml` or `config.yaml`. Every
+secret BOP uses (database passwords, the restic repository password, API
+tokens) can be supplied in one of two ways, chosen per secret:
 
-- **`*_file`**: a path to a file containing just the secret
+- **`*_file`**: a path to a file that contains only the secret
   (`storage.restic.password_file`, `api.tokens_file`,
-  `api.write_tokens_file`). BOP reads the file's contents at the moment
-  it's needed. The `api.*_file` pair are the one exception to "just the
-  secret": each supports one token per line (blank lines and `#` comments
-  ignored), since an API can reasonably have more than one valid caller
-  per scope.
-- **`*_env`**: the *name* of an environment variable holding the secret
-  (`storage.restic.password_env`, postgres's `config.password_env`,
-  `api.token_env`, `api.write_token_env`). BOP reads that variable from
-  its own process environment at config/inventory load time (or, for the
-  `api.*` pair, controller startup) - which means **something has to put
-  it there before BOP starts**. BOP does not read a `.env` file or any
-  secrets store itself. Unlike the `*_file` variant, an env var holds
-  exactly one token, not a list.
+  `api.write_tokens_file`). BOP reads it when it needs it. The `api.*`
+  token files are the exception: they take one token per line (blank
+  lines and `#` comments are ignored), since you may want several valid
+  callers.
+- **`*_env`**: the *name* of an environment variable that holds the
+  secret (`storage.restic.password_env`, the database plugins'
+  `config.password_env`, `api.token_env`, `api.write_token_env`). BOP
+  reads it when loading config and inventory (API tokens at controller
+  startup), so **something has to set it before BOP starts**. BOP doesn't
+  read `.env` files or secret stores itself. An env var holds exactly one
+  token.
 
 ```yaml
 postgres:
@@ -200,11 +185,11 @@ api:
 
 ### Delivering the value: systemd (recommended)
 
-Since BOP doesn't load secrets itself, use the process supervisor to inject
-them. On a systemd-managed host, two directives cover both mechanisms above:
+BOP doesn't load secrets itself, so let the process supervisor do it.
+With systemd, two directives cover both options:
 
-- **`EnvironmentFile=`** for `*_env` secrets - a `KEY=value` file systemd
-  reads and injects into BOP's environment before exec'ing it:
+- **`EnvironmentFile=`** for `*_env` secrets. systemd reads a
+  `KEY=value` file and puts it in BOP's environment:
   ```ini
   # /etc/systemd/system/bop-controller.service
   [Service]
@@ -216,13 +201,12 @@ them. On a systemd-managed host, two directives cover both mechanisms above:
   PG_BACKUP_PASSWORD=...
   RESTIC_REPO_PASSWORD=...
   ```
-  Restrict this file's permissions the same way you would
-  `restic-password.txt` below (`chmod 600`, owned by the service user).
+  Lock this file down like `restic-password.txt` below (`chmod 600`,
+  owned by the service user).
 
-- **`LoadCredential=`** for `*_file` secrets - systemd mounts the file into
-  a runtime-only tmpfs directory that doesn't persist across reboots and
-  isn't readable by other users, which is a real improvement over a
-  permanent plaintext file on disk:
+- **`LoadCredential=`** for `*_file` secrets. systemd exposes the file in
+  a tmpfs directory that only the service can read and that doesn't
+  survive a reboot, which is better than a plaintext file on disk:
   ```ini
   LoadCredential=restic-password:/etc/bop/restic-password.txt
   ```
@@ -230,29 +214,25 @@ them. On a systemd-managed host, two directives cover both mechanisms above:
   `${CREDENTIALS_DIRECTORY}/restic-password` (systemd expands this into
   BOP's environment as `$CREDENTIALS_DIRECTORY`).
 
-Without a process supervisor doing this, the simplest correct option is
-still a `*_file` pointing at a permission-locked-down plaintext file - the
-same trust model as an SSH private key file:
+Without a supervisor, use a `*_file` pointing at a plaintext file with
+tight permissions, the same way you'd treat an SSH private key:
 
 ```bash
 echo "my_restic_repo_pass" > /etc/bop/restic-password.txt
 chmod 600 /etc/bop/restic-password.txt
 ```
 
-**`secrets.env_file`** is a config key documenting the *shape* operators
-should give this file - it is not currently read by BOP itself (there is no
-built-in `.env` loader). Use `EnvironmentFile=` above, or your own
-supervisor's equivalent, to actually get it into BOP's environment.
+**`secrets.env_file`** only documents where that file is expected to
+live. BOP doesn't read it (there's no built-in `.env` loader), so use
+`EnvironmentFile=` or your supervisor's equivalent.
 
-**(Future)** SOPS/age integration to encrypt secret values directly inside a
-still-committable `inventory.yaml`/`config.yaml` is a real option if a
-later phase's deployment model (e.g. a fleet with inventory checked into
-git) needs it - deliberately not built for Phase 1's single-controller,
-local-file deployment, where it would add a key-bootstrapping problem
-without solving one that exists yet.
+**(Future)** SOPS/age could encrypt secrets inside a committed
+`inventory.yaml`/`config.yaml`. That would matter for a fleet with its
+inventory in git. For a single controller with local files it would just
+add a key-distribution problem, so I haven't built it.
 
 ## Next
 
-> **Note:** a dedicated User Guide doesn't exist yet. Continue to the
-> [Quickstart](quickstart.md) to fully define your infrastructure.
+Continue to the [Quickstart](quickstart.md) to set up your first
+backup.
 

@@ -250,10 +250,9 @@ func TestRetrieveFailsWhenSnapshotHasNoRecordedPath(t *testing.T) {
 }
 
 // findRestic locates the restic binary for the integration test below,
-// skipping the test if it isn't available - the suite must stay green on
-// a machine without restic installed. Checks PATH first (correct in CI
-// and once a new terminal picks up this dev machine's updated user PATH),
-// then falls back to the known install location from this session.
+// skipping the test if it isn't available so the suite stays green on a
+// machine without restic. Checks PATH first, then falls back to the usual
+// per-user install location on my dev machine.
 func findRestic(t *testing.T) string {
 	t.Helper()
 	if path, err := exec.LookPath("restic"); err == nil {

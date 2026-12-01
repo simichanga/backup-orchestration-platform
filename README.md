@@ -2,87 +2,105 @@
 
 [![CI](https://github.com/simichanga/backup-orchestration-platform/actions/workflows/ci.yml/badge.svg)](https://github.com/simichanga/backup-orchestration-platform/actions/workflows/ci.yml)
 
-BOP orchestrates backups across a fleet of hosts: scheduling, inventory,
-verification, and retention. It doesn't implement its own storage engine -
-backup data is stored via [restic](https://restic.net/), which BOP shells
-out to.
+BOP schedules, runs, verifies and prunes backups across a fleet of
+servers. It handles the orchestration side (inventory, scheduling,
+verification, retention) and leaves storage to
+[restic](https://restic.net/), which it calls out to.
+
+It ships as a single Go binary (`bop`) with a React web console built in.
+
+## What it does
+
+- **Plugins for each data source**: PostgreSQL, MariaDB, filesystem
+  paths, systemd journal and Docker container logs, and IBM Informix.
+  Most plugins reach hosts over SSH. PostgreSQL and MariaDB can also run
+  their dump tool inside a container with `docker exec`.
+- **Three levels of verification**: a structural check on the backup
+  itself, a restic integrity check after upload, and an optional restore
+  test into a scratch target so you know the backup actually restores.
+- **Cron scheduling and retention policies** per host and plugin, defined
+  in `inventory.yaml`.
+- **Metadata in SQLite or PostgreSQL**, covering jobs, snapshots and a
+  full event history (age-pruned).
+- **Prometheus metrics** and structured logs.
+- **Optional REST API** with separate read and write token scopes, plus
+  a web console served from the same port. No separate deployment or
+  Node.js runtime needed.
+- **Plugin settings editable from the web UI** for informix, postgres and
+  filesystem, applied without restarting the controller.
+- **Release pipeline and pull-based deployment**: tagged builds for
+  Windows and Linux, and a systemd timer on each host that picks up new
+  releases and rolls back if the new version doesn't start.
 
 ## Status
 
-Phase 1 (documented in [docs/01-introduction.md](docs/01-introduction.md))
-is a complete, working vertical slice: a single controller binary,
-SSH-based plugins for PostgreSQL and filesystem backups, Restic storage,
-SQLite metadata, and an in-process cron scheduler. Every code path
-(including both of postgres's invocation modes - direct and
-`docker exec`) has been run against real infrastructure at least once, not
-just unit-tested - see [docs/04-writing-plugins.md](docs/04-writing-plugins.md#testing-expectations)
-for what that verification covered.
+The core works end to end: a single controller with SSH plugins, restic
+storage, SQLite/Postgres metadata and an in-process scheduler. The
+postgres (direct and `docker exec`) and filesystem plugins were run
+against real hosts and containers, not just unit tests. [docs/04-writing-plugins.md](docs/04-writing-plugins.md#testing-expectations)
+lists what was covered.
 
-A third plugin, `informix`, backs up IBM Informix databases through a
-separate [ifx-agent](https://github.com/simichanga/informix-odbc) gRPC
-subprocess instead of SSH - see
-[docs/03-getting-started/inventory-reference.md](docs/03-getting-started/inventory-reference.md#informix).
-Every registered plugin (`informix`, `postgres`, `filesystem`) can also
-be configured through the API or web UI instead of `inventory.yaml`,
-with no controller restart - see
-[docs/05-operations.md](docs/05-operations.md#web-configurable-plugin-settings).
+Plugin details:
 
-A fourth plugin, `mariadb`, mirrors `postgres` for MariaDB (direct or
-`docker exec`, `mariadb-dump --single-transaction`) and can read the
-password from the database container's own environment instead of BOP's
-- see [the inventory reference](docs/03-getting-started/inventory-reference.md#mariadb).
-It is configured via `inventory.yaml` only (no web UI form yet).
+- `informix` talks to a separate
+  [ifx-agent](https://github.com/simichanga/informix-odbc) gRPC process
+  instead of SSH. See
+  [the inventory reference](docs/03-getting-started/inventory-reference.md#informix).
+- `mariadb` works like `postgres` (direct or `docker exec`, using
+  `mariadb-dump --single-transaction`) and can take the password from
+  the database container's own environment. It's configured in
+  `inventory.yaml` only for now. See
+  [the inventory reference](docs/03-getting-started/inventory-reference.md#mariadb).
+- `logs` backs up a rolling window of the systemd journal and of Docker
+  containers matched by name pattern. See
+  [the inventory reference](docs/03-getting-started/inventory-reference.md#logs).
+- `informix`, `postgres` and `filesystem` can be configured from the API
+  or web UI instead of `inventory.yaml`. See
+  [operations](docs/05-operations.md#web-configurable-plugin-settings).
 
-A `logs` plugin backs up the systemd journal and Docker container logs
-(a rolling window per run, containers discovered by name pattern) - see
-[the inventory reference](docs/03-getting-started/inventory-reference.md#logs).
+The HTTP API (`api.enabled`, off by default) is described in
+[docs/05-operations.md](docs/05-operations.md#http-api-and-web-ui). Events
+are stored in the metadata database and pruned by age. See
+[docs/02-architecture.md](docs/02-architecture.md#event-system).
 
-There's an optional HTTP API (`api.enabled`, off by default, bearer-token
-auth) covering hosts/jobs/snapshots/events (read-only tokens) plus
-triggering an ad-hoc backup (`POST /v1/backups`, a separate write-scoped
-token), and a browser-based ops console (`web/`, a React/TypeScript SPA
-embedded into the `bop` binary and served from the same port - no
-separate deploy or Node.js runtime required to run it) - see
-[docs/05-operations.md](docs/05-operations.md#http-api-and-web-ui).
-Every controller event is durably persisted and age-pruned (`metadata.db`'s
-`events` table, `metadata.event_retention`) - see
-[docs/02-architecture.md](docs/02-architecture.md#event-system). There is
-no multi-controller/HA story, restore still stays CLI-only, and there's no
-out-of-process plugin loading yet - see
-[docs/02-architecture.md](docs/02-architecture.md) and
-[docs/05-operations.md](docs/05-operations.md#known-operational-behavior-read-before-youre-paged)
-for the current honest limitations. Design proposals (not implemented)
-exist for both of those gaps:
-[docs/06-high-availability.md](docs/06-high-availability.md) and
-[docs/07-out-of-process-plugins.md](docs/07-out-of-process-plugins.md).
-See [docs/08-roadmap.md](docs/08-roadmap.md) for the full prioritized-but
--not-yet-decided list of what's next.
+Not there yet:
+
+- Only one controller runs at a time, so there's no high availability.
+- Restores are CLI-only (`bop restore`).
+- Plugins are compiled into the binary and can't be loaded at runtime.
+
+I've written designs for the first and last of these
+([HA](docs/06-high-availability.md),
+[out-of-process plugins](docs/07-out-of-process-plugins.md)) but haven't
+built them yet. The operational caveats are listed in
+[docs/05-operations.md](docs/05-operations.md#known-operational-behavior-read-before-youre-paged),
+and [docs/08-roadmap.md](docs/08-roadmap.md) covers what's next.
 
 ## Getting Started
 
-New machine? `make setup` checks every tool this needs is actually
-installed and working, and tells you exactly which one is missing if
-not - then it scaffolds `config.yaml`/`inventory.yaml`/`data/` from the
-committed `*.example.yaml` templates so `make run`/`make dev` have
-something real to point at immediately.
+On a new machine, run `make setup`. It checks that the required tools are
+installed and tells you which one is missing. It also creates
+`config.yaml`, `inventory.yaml` and `data/` from the `*.example.yaml`
+templates.
 
-Just want to see it work? [TESTING.md](TESTING.md) - `make demo` spins up
-a real demo and opens the web UI, no manual config required.
+To just see it working, run `make demo`. It starts a throwaway Docker
+target, runs a real controller against it and opens the web UI. Details
+are in [TESTING.md](TESTING.md).
 
 1. [Installation](docs/03-getting-started/installation.md)
-2. [Quickstart](docs/03-getting-started/quickstart.md) - configure a host,
+2. [Quickstart](docs/03-getting-started/quickstart.md): configure a host,
    run a backup, list snapshots, test a restore.
 3. [Configuration Reference](docs/03-getting-started/configuration.md)
 4. [Inventory Reference](docs/03-getting-started/inventory-reference.md)
-5. [Running BOP in Production](docs/05-operations.md) - systemd unit,
-   secrets delivery, monitoring, operational gotchas.
+5. [Running BOP in Production](docs/05-operations.md): systemd unit,
+   secrets, monitoring, known caveats.
 
-Writing a new plugin (a new data source beyond postgres/filesystem)? Start
-at [docs/04-writing-plugins.md](docs/04-writing-plugins.md).
+To add a new data source, start with
+[docs/04-writing-plugins.md](docs/04-writing-plugins.md).
 
 ## Building and running
 
-`make` (bare, or `make help`) lists every target:
+`make` (or `make help`) lists the targets:
 
 ```
 make setup         Check required tools are installed and working, scaffold config.yaml/inventory.yaml/data/
@@ -99,33 +117,30 @@ make fmt           List any files gofmt would reformat
 make clean         Remove bin/
 ```
 
-Every target works the same way on Windows (PowerShell, `scripts/*.ps1`)
-and Linux (bash, `scripts/*.sh`) - `make` picks the right script for the
-OS it's running on. Verified on both: Windows natively, Linux via a real
-WSL2 Ubuntu environment (not just Git Bash).
+The targets work on both Windows (PowerShell, `scripts/*.ps1`) and Linux
+(bash, `scripts/*.sh`). `make` picks the right script for the OS. I've run
+them on Windows and on Ubuntu under WSL2.
 
-`make run`/`make dev` need a real `config.yaml` (`CONFIG=path` to override
-the default) - `make demo` doesn't, it builds a real one for you. See
-[TESTING.md](TESTING.md) for what `make demo`/`scripts/try-it-out.*`
-actually do.
+`make run` and `make dev` need a `config.yaml` (use `CONFIG=path` to
+point somewhere else). `make demo` generates its own.
 
-Plain `go build -o bin/bop ./cmd/bop` also works and doesn't need `make`
-or Node.js at all - `internal/webui/dist` (the built web UI, see
-`web/README.md`) is committed, so the frontend is already baked in. After
-changing anything under `web/`, run `make build-web` and commit the
-result - CI checks that `internal/webui/dist` isn't stale.
+You can also build without `make` or Node.js:
+`go build -o bin/bop ./cmd/bop`. The built web UI in
+`internal/webui/dist` is committed, so the binary already includes it. If
+you change anything under `web/`, run `make build-web` and commit the
+output. CI fails if `internal/webui/dist` is out of date.
 
-[.github/workflows/ci.yml](.github/workflows/ci.yml) runs the same build/vet/fmt
-checks on every push, plus `go test -race ./...` (the race detector needs a C
-toolchain, so it only runs in CI, not on a plain Windows dev machine) and
-`web`'s Vitest suite.
+[CI](.github/workflows/ci.yml) runs build, vet, gofmt, `go test -race`
+and the Vitest suite on every push. It also runs the metadata tests a
+second time against a real PostgreSQL container.
 
 ## Architecture
 
-Hexagonal / ports-and-adapters: `BackupPlugin` (a data source), `StorageProvider`
-(a backup destination), and `Queue` (scheduler-to-controller handoff) are
-the ports. See [docs/02-architecture.md](docs/02-architecture.md) for the
-full design, including the three-tier verification model (structural ->
-storage integrity -> restore test) and the job-durability contract that
-makes the metadata service, not the queue, the system of record for
-scheduled work.
+BOP uses a ports-and-adapters layout with three ports: `BackupPlugin`
+(where data comes from), `StorageProvider` (where it goes) and `Queue`
+(how the scheduler hands jobs to the controller). The metadata database,
+not the in-memory queue, is the record of pending work, so jobs survive
+a controller restart.
+
+[docs/02-architecture.md](docs/02-architecture.md) walks through the full
+backup pipeline and the verification model.

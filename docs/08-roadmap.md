@@ -1,156 +1,98 @@
 # Roadmap
 
-This is the honest list of what's built, what's designed but not built,
-and what hasn't been scoped at all - written so the next unit of work
-starts from a decision, not a guess. Like every other doc in this
-project, it's written before the work rather than after, and it doesn't
-prioritize on its own: the ordering below is a starting proposal, not a
-commitment - see "How to use this list" at the bottom.
+What's built, what's designed but not built, and what hasn't been looked
+at yet. The order below is my current thinking, not a commitment.
 
 ## Where things stand
 
-**Shipped and verified against real infrastructure:** single-controller
-orchestration (SSH-based postgres/filesystem plugins, restic storage,
-SQLite metadata, cron scheduler, three-tier verification), an HTTP API
-(read tokens + a separate write-scoped token for `POST /v1/backups`),
-durable age-pruned events, and a browser UI served from the same binary.
-CI builds/vets/formats/races on every push. See [README.md](../README.md)
-for the full current-state summary.
+**Done:** single-controller
+orchestration (postgres, mariadb, filesystem, logs and informix plugins,
+restic storage, SQLite or Postgres metadata, cron scheduling,
+three-level verification), the HTTP API with separate read and write
+tokens, stored and age-pruned events, the embedded web UI, and a release
+pipeline with pull-based deployment. CI builds, vets, checks formatting
+and runs the race detector on every push. [README.md](../README.md) has
+the summary.
 
-## What's actually blocking production use
+## What's blocking production use
 
-These are the gaps that matter if someone wants to run BOP for real, not
-just try it out.
+### 1. No high availability
 
-### 1. No multi-controller / HA story
-
-**Milestone 1 of 2 shipped 2026-08-10.** One controller, one in-memory
-queue. Losing the controller host loses in-flight scheduling state until
-it's back (already-stored backups are unaffected - see
+One controller and one in-memory queue. If the controller host goes
+down, scheduling stops until it's back (stored backups are fine, see
 [docs/05-operations.md](05-operations.md#known-operational-behavior-read-before-youre-paged)).
-[docs/06-high-availability.md](06-high-availability.md) is a complete
-design proposal (Postgres advisory-lock leader election, active-passive,
-a Postgres-backed shared queue table) - every open question it used to
-list is decided (see that doc's "Decisions" section).
+The design is in [docs/06-high-availability.md](06-high-availability.md):
+active-passive, leader election with Postgres advisory locks, and a
+Postgres queue table.
 
-Implementation is two milestones, in order:
+Two steps:
 
-1. **Done: `metadata.driver: postgres`.** A single-controller deployment
-   can now run against Postgres instead of SQLite - `internal/metadata`
-   (jackc/pgx/v5, pure Go, keeps `CGO_ENABLED=0` cross-compilation working)
-   and `internal/cli/wiring.go`. Verified against a real `postgres:16-
-   alpine` container: the full existing metadata test suite passes against
-   it (not a thinner Postgres-only smoke test), and a real `bop controller`
-   run against it correctly applied schema, reconciled queued jobs on
-   startup, and served reads/writes through the HTTP API. CI runs the same
-   suite against a Postgres service container on every push. SQLite
-   remains the default and is fully supported - this is opt-in.
-2. **Not started: leader election + the shared queue table.** Builds on
-   milestone 1's foundation. Still the highest-stakes remaining piece - it
-   touches the crash-recovery model and introduces the first genuinely
-   concurrent multi-process behavior in the codebase - treat it as its own
-   scoped unit of work with its own real-infrastructure verification, not
-   a continuation of milestone 1's commit.
+1. **Done: `metadata.driver: postgres`.** A single controller can use
+   Postgres instead of SQLite (`internal/metadata`, pgx, which is pure Go
+   so cross-compiling with `CGO_ENABLED=0` still works). The full
+   metadata test suite passes against a real Postgres, and CI runs it on
+   every push. SQLite is still the default.
+2. **Not started: leader election and the shared queue.** This is the
+   riskiest piece left, since it brings real multi-process concurrency
+   and touches crash recovery. It needs its own testing against real
+   infrastructure.
 
 ### 2. Release & distribution
 
-Done - [.github/workflows/release.yml](../.github/workflows/release.yml)
-cross-compiles Windows and Linux amd64 binaries and publishes them to
-GitHub Releases on a tag push.
+Done. [release.yml](../.github/workflows/release.yml) builds Windows and
+Linux amd64 binaries and publishes them to GitHub Releases when a tag is
+pushed. Hosts update themselves from releases, see
+[deploy/README.md](../deploy/README.md).
 
 ### 3. Restore is CLI-only
 
-`bop restore` deliberately never got an HTTP endpoint - the mutating API
-endpoint work was scoped narrowly to `POST /v1/backups` only, since
-restore is higher-stakes (it reads back and can overwrite real state) and
-was judged to deserve its own scoping round rather than shipping by
-default alongside trigger-backup. Still true; still needs that round.
+`bop restore` has no API endpoint on purpose. Restoring can overwrite
+real data, so it's riskier than triggering a backup and needs its own
+design before it goes in the API.
 
 ### 4. Frontend test coverage
 
-Done, in the sense that matters (every real logic path has a test) rather
-than "100% of files touched." Vitest + React Testing Library are wired up
-(`web/vite.config.ts`'s `test` block, `make test-web`, and a CI step), with
-68 tests across 14 files covering: `src/api/client.ts`'s auth/401 handling
-and `src/state/auth.tsx` (including a regression test for the exact
-read-only-token-logs-out-the-session bug manual Playwright testing caught
-once); the pure `src/lib/format.ts`/`src/lib/activity.ts`;
-`src/components/Seal.tsx`'s `sealTierForEvents` (the verification-tier
-derivation, not decoration); `src/hooks/useApi.ts` (stale-request guarding,
-silent background-refresh-on-error, visibility-based poll pause/resume -
-previously verified only by hand); `src/components/TriggerBackupModal.tsx`'s
-write-scope-401 inline error path (the exact thing TESTING.md tells users to
-go check manually); and all seven pages under `src/pages/` (status/host/job
-filters, the type-then-Apply pattern on Events, the auto-select-first-host
-effect on Snapshots, dashboard stat derivation with the recharts-dependent
-`ActivityChart` mocked out since jsdom has no `ResizeObserver`). Every
-regression test added this round that guards non-obvious behavior was
-mutation-verified (break the behavior, confirm red, revert), not just
-trusted on green. Pure layout/presentational pieces (`AppShell`, `Page`,
-`StatusPill`) remain untested - deliberately, there's no real logic there
-to regress.
+Done for every piece of real logic. Vitest and React Testing Library run
+via `make test-web` and in CI. The suite covers:
 
-### 5. Secrets-at-rest is minimal by design, not by accident
+- `src/api/client.ts` and `src/state/auth.tsx`, including a regression
+  test for a bug where a read-only token's 401 logged the user out.
+- `src/lib/format.ts` and `src/lib/activity.ts`.
+- `sealTierForEvents` in `src/components/Seal.tsx`.
+- `src/hooks/useApi.ts`: ignoring stale responses, quiet background
+  refresh on error, pausing polling when the tab is hidden.
+- The write-scope error in `src/components/TriggerBackupModal.tsx`.
+- All seven pages under `src/pages/`, with the recharts `ActivityChart`
+  mocked because jsdom has no `ResizeObserver`.
 
-No BOP-side encryption or `.env` loading - every secret comes in via
-`*_file`/`*_env`, delivered in production by systemd
-`EnvironmentFile=`/`LoadCredential=`. This was a deliberate Phase 1 scope
-decision, not an oversight, but it's worth re-examining once BOP is
-actually handling production credentials somewhere that systemd's
-delivery mechanism doesn't cover (e.g. Kubernetes, where the equivalent
-is usually a mounted Secret - already compatible with `*_file`, so this
-may turn out to need nothing new).
+For regression tests on non-obvious behavior, I broke the code on
+purpose to confirm the test fails, then reverted. Pure layout components
+(`AppShell`, `Page`, `StatusPill`) have no tests, since there's no logic
+in them.
+
+### 5. Secrets at rest are minimal on purpose
+
+BOP doesn't encrypt secrets or load `.env` files. Everything comes in
+through `*_file` or `*_env`, which systemd's
+`EnvironmentFile=`/`LoadCredential=` handle in production. That's worth
+revisiting if BOP runs somewhere systemd doesn't, though on Kubernetes a
+mounted Secret already works with `*_file`.
 
 ## Extensibility
 
 ### Out-of-process plugin loading
 
-[docs/07-out-of-process-plugins.md](07-out-of-process-plugins.md) is a
-complete design proposal (subprocess + gRPC, the HashiCorp go-plugin
-pattern, minisign-based signing) with two open questions left (priority
-relative to HA is now decided - HA is next, see above):
-- minisign vs. cosign/GPG for signing.
-- Whether a bad signature should block `bop controller` startup entirely
-  or just skip that one plugin.
+Designed in [docs/07-out-of-process-plugins.md](07-out-of-process-plugins.md)
+(subprocess + gRPC using go-plugin, minisign signing). Still open:
 
-Also needs a fresh scoping round before any code - same standing policy
-as HA.
+- minisign vs cosign/GPG for signing.
+- Whether a bad signature should stop the controller from starting or
+  just skip that plugin.
 
-## Frontend evolution
+It comes after HA.
 
-The UI (`web/`) covers everything the API exposes today. Two enhancements
-scoped earlier (2026-08-10) both shipped same-day, before this doc's test-
-coverage item was picked up: live client-side polling so a queued→running→
-succeeded transition shows up without a manual reload, and a real activity
-visualization on the dashboard built from actual job/event timestamps (not
-sample data). See `2b6ea2b` for both.
+## Not planned
 
-## Known cosmetic nit
-
-Fixed (2026-08-10). `bop health --plugin X` where `X` is registered but not
-configured for that specific host used to return a raw config-parse error
-("postgres: no config provided", doubly wrapped) instead of a clean
-"not configured for this host" message - `Controller.BuildPlugin` (and
-`runPipeline`, the same bug on the real backup-job path, not just the CLI
-check) now checks whether the host's inventory entry lists the plugin at
-all before ever reaching the plugin's own config parsing.
-
-## Explicitly not planned
-
-Carried forward from [docs/02-architecture.md](02-architecture.md) and
-[docs/07-out-of-process-plugins.md](07-out-of-process-plugins.md) - these
-were considered and rejected, not simply not-yet-done: gRPC alongside
-REST (deferred until something actually needs it), a plugin
-registry/marketplace, hot-reloading plugins without a controller restart,
-OS-level sandboxing for out-of-process plugins beyond ordinary process
-isolation, and non-Go plugin SDKs.
-
-## How to use this list
-
-Nothing here is prioritized by default - "prod-grade" and
-"future-proof" cut in different directions depending on what BOP is
-actually about to be used for (a single team's internal tool has a very
-different HA/security bar than something exposed to other teams). Before
-starting on any numbered item above, it should get the same treatment
-everything else in this project has: a scoping conversation, not an
-assumption.
+These were considered and rejected: gRPC next to REST (until something
+needs it), a plugin marketplace, hot-reloading plugins, OS-level
+sandboxing for external plugins, and plugin SDKs in other languages.
