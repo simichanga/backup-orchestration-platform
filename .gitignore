@@ -23,3 +23,6 @@
 .DS_Store
 .idea/
 .vscode/
+
+# Local assistant notes
+CLAUDE.md
